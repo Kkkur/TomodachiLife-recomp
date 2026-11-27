@@ -343,11 +343,13 @@ static void bc_rt_flush(void);
  * pixels: the 2x2 pass took half of the island's GPU time in 68 pieces a frame) and for the others; the top lines at exit */
 static int g_pe_on = -1;
 static LONG64 g_pe_n[2][8192], g_pe_tgt[2], g_pe_same;
+static void lp_pass_end_hook(void);              /* TEST: TOMO_VK_LITPROBE (defined before draw_prepare) */
+static void lp_pass_begin_hook(int w, int h);
 static void pass_end_at(int line) {
     if (!R.in_pass) return;
     if (g_pe_on < 0) g_pe_on = getenv("SSBU_VK_PASSWHY") && atoi(getenv("SSBU_VK_PASSWHY"));
     if (g_pe_on && line > 0 && line < 8192) g_pe_n[R.pass_w <= 4 && R.pass_h <= 4 ? 0 : 1][line]++;
-    vkCmdEndRendering(R.cmd); R.in_pass = 0; CKPT_OP("pass end (w, h)", 0, R.pass_w, R.pass_h, 0); probe_pass(); bc_rt_flush();
+    vkCmdEndRendering(R.cmd); R.in_pass = 0; CKPT_OP("pass end (w, h)", 0, R.pass_w, R.pass_h, 0); probe_pass(); bc_rt_flush(); lp_pass_end_hook();
 }
 #define pass_end() pass_end_at(__LINE__)
 static void pass_why_report(void) {
@@ -2139,6 +2141,7 @@ static int pass_begin(void) {
     CKPT_OP("pass begin (first colour view, w, h, colour count)", ca[0].imageView, w, h, R.ncol);
     vkCmdBeginRendering(R.cmd, &ri);
     R.in_pass = 1; R.pass_w = w; R.pass_h = h;
+    lp_pass_begin_hook(w, h);
     return 1;
 }
 
@@ -3511,8 +3514,293 @@ static void flk_log_draw(void) {
     }
     printf("%c", 10);
 }
+/* ---- TEST, TOMO_VK_LITPROBE=N (Mali black lighting), all gated by it. Frames N .. N+TOMO_VK_LITPROBE_FRAMES-1 (2):
+ *  every pass begun (targets, level / layer drawn); cube, cube-array, square-array and small (<= 16x16) colour targets are read
+ *  back after their pass (at the next draw or SetRenderTargets, never inside pass_end); every draw whose fragment stage has a
+ *  samplerCubeArray (TOMO_VK_LITPROBE_ALL=1: every draw; command-list replays included: replay -> OP_DRAW_* -> draw_prepare):
+ *  programs, state, every buffer and texture binding. Deep (stalls): the first TOMO_VK_LITPROBE_MAX (4) lit draws and the first
+ *  lit draw of each further fragment program, up to TOMO_VK_LITPROBE_DEEP (24): fragment constant buffers as the GPU reads them
+ *  and a read-back of every fragment texture. At most TOMO_VK_LITPROBE_LINES (60000) lines. */
+typedef struct { Tex *t; int level, layer, pass, draws; } LpPend;
+static long long g_lp_f0 = -2, g_lp_f1;
+static int g_lp_max, g_lp_deepmax, g_lp_all, g_lp_cap, g_lp_lines, g_lp_busy, g_lp_pass, g_lp_cap_on, g_lp_ndeep, g_lp_npend, g_lp_nprog;
+static int g_lp_progs[64];
+static LONG64 g_lp_d0;
+static LpPend g_lp_pend[64];
+static int lp_win(void) {
+    if (g_lp_f0 == -2) {
+        const char *e = getenv("TOMO_VK_LITPROBE"); g_lp_f0 = e && e[0] ? atoll(e) : -1;
+        e = getenv("TOMO_VK_LITPROBE_FRAMES"); g_lp_f1 = g_lp_f0 + (e && e[0] ? atoll(e) : 2);
+        e = getenv("TOMO_VK_LITPROBE_MAX"); g_lp_max = e && e[0] ? atoi(e) : 4;
+        e = getenv("TOMO_VK_LITPROBE_DEEP"); g_lp_deepmax = e && e[0] ? atoi(e) : 24;
+        e = getenv("TOMO_VK_LITPROBE_ALL"); g_lp_all = e && e[0] && atoi(e);
+        e = getenv("TOMO_VK_LITPROBE_LINES"); g_lp_cap = e && e[0] ? atoi(e) : 60000;
+        if (g_lp_f0 >= 0) printf("nvn_vk_lp: probe in frames %lld..%lld: deep for %d draws + %d programs, every draw %d, at most %d lines\n", g_lp_f0, g_lp_f1 - 1, g_lp_max, g_lp_deepmax, g_lp_all, g_lp_cap);
+    }
+    if (g_lp_f0 < 0 || g_lp_lines >= g_lp_cap) return 0;
+    long long f = (long long)nvn_front_frame_next();
+    return f >= g_lp_f0 && f < g_lp_f1;
+}
+static void lpf(const char *fmt, ...) {
+    va_list ap;
+    if (g_lp_lines >= g_lp_cap) return;
+    va_start(ap, fmt); vprintf(fmt, ap); va_end(ap);
+    if (strchr(fmt, '\n') && ++g_lp_lines == g_lp_cap) printf("nvn_vk_lp: the line cap is reached: no more probe lines\n");
+}
+static float lp_uf(uint32_t v, int mb) {
+    int e = (int)(v >> mb) & 31; uint32_t m = v & ((1u << mb) - 1);
+    if (e == 31) return m ? NAN : INFINITY;
+    return e ? ldexpf(1.0f + (float)m / (float)(1u << mb), e - 15) : ldexpf((float)m / (float)(1u << mb), -14);
+}
+static int lp_texel(VkFormat f, const uint8_t *p, float o[4]) {      /* the bytes of one texel (0: not decoded here) */
+    uint32_t w; uint16_t h; int n;
+    o[0] = o[1] = o[2] = 0.0f; o[3] = 1.0f;
+    switch (f) {
+    case VK_FORMAT_R8_UNORM: o[0] = p[0] / 255.0f; return 1;
+    case VK_FORMAT_R8G8_UNORM: o[0] = p[0] / 255.0f; o[1] = p[1] / 255.0f; return 2;
+    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: for (n = 0; n < 4; n++) o[n] = p[n] / 255.0f; return 4;
+    case VK_FORMAT_R8G8B8A8_SNORM: for (n = 0; n < 4; n++) o[n] = (float)(int8_t)p[n] / 127.0f; return 4;
+    case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: o[0] = p[2] / 255.0f; o[1] = p[1] / 255.0f; o[2] = p[0] / 255.0f; o[3] = p[3] / 255.0f; return 4;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: memcpy(&w, p, 4); o[0] = (w & 1023) / 1023.0f; o[1] = (w >> 10 & 1023) / 1023.0f; o[2] = (w >> 20 & 1023) / 1023.0f; o[3] = (w >> 30) / 3.0f; return 4;
+    case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16B16A16_SFLOAT:
+        n = f == VK_FORMAT_R16_SFLOAT ? 1 : f == VK_FORMAT_R16G16_SFLOAT ? 2 : 4;
+        for (int i = 0; i < n; i++) { memcpy(&h, p + 2 * i, 2); o[i] = half_to_f32(h); } return 2 * n;
+    case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16B16A16_UNORM:
+        n = f == VK_FORMAT_R16_UNORM ? 1 : f == VK_FORMAT_R16G16_UNORM ? 2 : 4;
+        for (int i = 0; i < n; i++) { memcpy(&h, p + 2 * i, 2); o[i] = h / 65535.0f; } return 2 * n;
+    case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32B32A32_SFLOAT:
+        n = f == VK_FORMAT_R32_SFLOAT ? 1 : f == VK_FORMAT_R32G32_SFLOAT ? 2 : 4;
+        memcpy(o, p, 4 * (size_t)n); return 4 * n;
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: memcpy(&w, p, 4); o[0] = lp_uf(w & 2047, 6); o[1] = lp_uf(w >> 11 & 2047, 6); o[2] = lp_uf(w >> 22 & 1023, 5); return 4;
+    case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: { memcpy(&w, p, 4); float s = ldexpf(1.0f, (int)(w >> 27) - 24); o[0] = (w & 511) * s; o[1] = (w >> 9 & 511) * s; o[2] = (w >> 18 & 511) * s; return 4; }
+    case VK_FORMAT_D16_UNORM: memcpy(&h, p, 2); o[0] = h / 65535.0f; return 2;
+    case VK_FORMAT_X8_D24_UNORM_PACK32: case VK_FORMAT_D24_UNORM_S8_UINT: memcpy(&w, p, 4); o[0] = (w & 0xffffff) / 16777215.0f; return 4;
+    case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_D32_SFLOAT_S8_UINT: memcpy(o, p, 4); return 4;
+    default: return 0;
+    }
+}
+/* one level / layer: the centre 16x16 (all of a smaller level) copied out and waited for; full: every texel when <= 64 */
+static void lp_tex(VTex *vt, int level, int layer, int full) {
+    static const uint8_t zb[16];
+    float o[4], mn[4], mx[4], ctr[4] = {0, 0, 0, 0};
+    int bpt = lp_texel(vt->fmt, zb, o), nan = 0;
+    if (!bpt || vt->samples > 1 || vt->is3d) { lpf("nvn_vk_lp:     level %d layer %d: not read (VkFormat %d, %d samples, 3D %d)\n", level, layer, (int)vt->fmt, vt->samples, vt->is3d); return; }
+    if (level < 0 || level >= vt->levels || layer < 0 || layer >= vt->layers) { lpf("nvn_vk_lp:     level %d layer %d: outside the image (%d levels, %d layers)\n", level, layer, vt->levels, vt->layers); return; }
+    if (vt->layout == VK_IMAGE_LAYOUT_UNDEFINED) { lpf("nvn_vk_lp:     level %d layer %d: layout UNDEFINED (never uploaded or drawn into)\n", level, layer); return; }
+    int lw = lvl_(vt->w, level), lh = lvl_(vt->h, level), rw = lw < 16 ? lw : 16, rh = lh < 16 ? lh : 16, sb = g_lp_busy;
+    VMem mem;
+    VkBuffer buf = vbuf_new((uint64_t)rw * (uint64_t)rh * (uint64_t)bpt, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &mem);
+    VkBufferImageCopy c;
+    memset(&c, 0, sizeof c);
+    c.imageSubresource.aspectMask = (vt->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : vt->aspect;
+    c.imageSubresource.mipLevel = (uint32_t)level; c.imageSubresource.baseArrayLayer = (uint32_t)layer; c.imageSubresource.layerCount = 1;
+    c.imageOffset.x = (lw - rw) / 2; c.imageOffset.y = (lh - rh) / 2;
+    c.imageExtent.width = (uint32_t)rw; c.imageExtent.height = (uint32_t)rh; c.imageExtent.depth = 1;
+    g_lp_busy = 1;                                 /* the passes this ends are not queued for read-back */
+    pass_end(); cmd_begin();
+    VkImageLayout was = vt->layout;
+    vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    vkCmdCopyImageToBuffer(R.cmd, vt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &c);
+    vt_layout(vt, was);                            /* back to the layout the draw's descriptors name */
+    cmd_wait_all(); cmd_begin();
+    g_lp_busy = sb;
+    for (int k = 0; k < 4; k++) { mn[k] = INFINITY; mx[k] = -INFINITY; }
+    for (int i = 0; i < rw * rh; i++) {
+        lp_texel(vt->fmt, (const uint8_t *)mem.map + (size_t)i * (size_t)bpt, o);
+        for (int k = 0; k < 4; k++) { if (o[k] != o[k]) { nan++; continue; } if (o[k] < mn[k]) mn[k] = o[k]; if (o[k] > mx[k]) mx[k] = o[k]; }
+        if (i == (rh / 2) * rw + rw / 2) memcpy(ctr, o, sizeof ctr);
+    }
+    lpf("nvn_vk_lp:     level %d layer %d (%dx%d, read %dx%d): centre %g %g %g %g | min %g %g %g %g | max %g %g %g %g | NaN %d\n", level, layer, lw, lh, rw, rh,
+        ctr[0], ctr[1], ctr[2], ctr[3], mn[0], mn[1], mn[2], mn[3], mx[0], mx[1], mx[2], mx[3], nan);
+    if (full && rw * rh <= 64) for (int y = 0; y < rh; y++) {
+        lpf("nvn_vk_lp:       row %d:", y);
+        for (int x = 0; x < rw; x++) { lp_texel(vt->fmt, (const uint8_t *)mem.map + (size_t)(y * rw + x) * (size_t)bpt, o); lpf(" (%g %g %g %g)", o[0], o[1], o[2], o[3]); }
+        lpf("\n");
+    }
+    vkDestroyBuffer(V.device, buf, NULL); vmem_free(mem);
+}
+static int lp_capture_kind(Tex *t, VTex *vt) {   /* 1 cube / cube array, 2 small (LUT), 3 square array of >= 6 layers */
+    if (!t || !vt) return 0;
+    if (t->b.target == 8 || t->b.target == 9) return 1;
+    if (vt->w <= 16 && vt->h <= 16) return 2;
+    if (vt->layers >= 6 && vt->w == vt->h) return 3;
+    return 0;
+}
+static void lp_target(const char *what, int i, const TargetRef *r, int colour) {
+    Tex *t = r->tex; VTex *vt = t && !t->dead ? (VTex *)t->vk : NULL;
+    if (!vt) { lpf("nvn_vk_lp:   %s %d: %s\n", what, i, t ? "dead or no image" : "none"); return; }
+    EView e;
+    eview_of(t, vt, &r->view, &e);
+    int ck = colour ? lp_capture_kind(t, vt) : 0;
+    lpf("nvn_vk_lp:   %s %d: tex %p %dx%d format 0x%x NVN target %d -> VkFormat %d f16 %d, image %dx%d %d levels %d layers; drawn level %d layer %d (face %d of cube %d); view set %02x format 0x%x; layout %d feedback %d rs %d%s\n",
+        what, i, (void *)t, t->b.width, t->b.height, (int)t->b.format, (int)t->b.target, (int)vt->fmt, vt->f16, vt->w, vt->h, vt->levels, vt->layers, e.lvl0, e.lay0, e.lay0 % 6, e.lay0 / 6,
+        (unsigned)r->view.set, (unsigned)r->view.format, (int)vt->layout, vt->feedback, vt->rs, ck == 1 ? " CUBE TARGET (read back after the pass)" : ck == 2 ? " SMALL/LUT TARGET (read back after the pass)" : ck == 3 ? " SQUARE ARRAY TARGET (read back after the pass)" : "");
+    if (ck) g_lp_cap_on = 1;
+}
+static void lp_pass_begin_hook(int w, int h) {
+    g_lp_cap_on = 0;
+    if (!lp_win()) return;
+    g_lp_pass++; g_lp_d0 = R.frame_draws;
+    lpf("nvn_vk_lp: pass #%d begun (frame %lld, %lld draws and %lld dispatches so far): %dx%d, %d colour%s\n", g_lp_pass, (long long)nvn_front_frame_next(), (long long)R.frame_draws, (long long)R.dispatches, w, h, R.ncol,
+        g_lp_busy ? " (reopened after a probe read-back)" : "");
+    for (int i = 0; i < R.ncol; i++) lp_target("colour", i, &R.col[i], 1);
+    if (R.depth.tex) lp_target("depth", 0, &R.depth, 0);
+}
+static void lp_pass_end_hook(void) {             /* queue only: no GPU work inside pass_end */
+    int on = g_lp_cap_on;
+    g_lp_cap_on = 0;
+    if (!on || g_lp_busy || R.frame_draws == g_lp_d0) return;
+    for (int i = 0; i < R.ncol; i++) {
+        Tex *t = R.col[i].tex; VTex *vt = t && !t->dead ? (VTex *)t->vk : NULL;
+        if (!lp_capture_kind(t, vt)) continue;
+        EView e;
+        eview_of(t, vt, &R.col[i].view, &e);
+        int j;
+        for (j = 0; j < g_lp_npend; j++) if (g_lp_pend[j].t == t && g_lp_pend[j].level == e.lvl0 && g_lp_pend[j].layer == e.lay0) break;
+        if (j == g_lp_npend && j < 64) { g_lp_pend[j].t = t; g_lp_pend[j].level = e.lvl0; g_lp_pend[j].layer = e.lay0; g_lp_pend[j].pass = g_lp_pass; g_lp_pend[j].draws = (int)(R.frame_draws - g_lp_d0); g_lp_npend++; }
+    }
+}
+static void lp_process(void) {                    /* the queued targets, read back (called where no command sequence is half recorded) */
+    static LpPend q[64];
+    if (!g_lp_npend || g_lp_busy) return;
+    int n = g_lp_npend;
+    memcpy(q, g_lp_pend, sizeof q[0] * (size_t)n); g_lp_npend = 0;
+    g_lp_busy = 1;
+    for (int i = 0; i < n; i++) {
+        Tex *t = q[i].t; VTex *vt = t && !t->dead ? (VTex *)t->vk : NULL;
+        if (!vt) continue;
+        lpf("nvn_vk_lp: after pass #%d (%d draws): target %p %dx%d format 0x%x NVN target %d VkFormat %d, level %d layer %d (face %d of cube %d):\n", q[i].pass, q[i].draws, (void *)t, t->b.width, t->b.height,
+            (int)t->b.format, (int)t->b.target, (int)vt->fmt, q[i].level, q[i].layer, q[i].layer % 6, q[i].layer / 6);
+        lp_tex(vt, q[i].level, q[i].layer, 1);
+    }
+    g_lp_busy = 0;
+    fflush(stdout);
+}
+static void lp_words(const uint8_t *p, uint64_t size, const char *src) {
+    unsigned nw = (unsigned)(size / 4), z = 0; uint32_t f[4] = {0, 0, 0, 0}, l[4] = {0, 0, 0, 0}; float ff[4], lf[4];
+    for (unsigned i = 0; i < nw; i++) { uint32_t x; memcpy(&x, p + 4 * (size_t)i, 4); z += x == 0; if (i < 4) f[i] = x; if (i + 4 >= nw) l[i + 4 - nw] = x; }
+    memcpy(ff, f, 16); memcpy(lf, l, 16);
+    lpf(" [%s] %u words, %u zero | first %08x %08x %08x %08x (%g %g %g %g) | last %08x %08x %08x %08x (%g %g %g %g)\n", src, nw, z, f[0], f[1], f[2], f[3], ff[0], ff[1], ff[2], ff[3], l[0], l[1], l[2], l[3], lf[0], lf[1], lf[2], lf[3]);
+}
+static void lp_bufs(VStage *vs, VStage *fs, const BufRef *bufs) {      /* the order of draw_prepare step 2: per stage, cbufs 1..17, then ssbos */
+    int ib = 0;
+    for (int s = 0; s < (fs ? 2 : 1); s++) {
+        VStage *v = s ? fs : vs;
+        for (unsigned n = 1; n < 34; n++) {
+            unsigned bit = n < 18 ? v->cbufs >> n & 1 : v->ssbos >> (n - 18) & 1;
+            if (!bit) continue;
+            const BufRef *b = &bufs[ib++];
+            const Range *g = n >= 3 && n < 18 ? &R.ubo[s][n - 3] : n >= 18 ? &R.ssbo[s][n - 18] : NULL;
+            lpf("nvn_vk_lp:   %s %s%u: guest %llx (%llu bytes), %s, %llu bytes at offset %llu:", s ? "fragment" : "vertex", n < 18 ? "cb" : "ssbo", n < 18 ? n : n - 18, g ? (unsigned long long)g->addr : 0ULL,
+                g ? (unsigned long long)g->size : 0ULL, b->zero ? "NOTHING BOUND (zeros)" : b->buf == R.ring ? "stream ring" : "GPU buffer (CB)", (unsigned long long)b->size, (unsigned long long)b->off);
+            if (b->zero) lpf("\n");
+            else if (b->buf == R.ring) lp_words((const uint8_t *)R.ring_mem.map + b->off, b->size, "as bound");
+            else if (g && g->addr) lp_words((const uint8_t *)P(g->addr), g->size, "guest memory; the GPU buffer may differ (deep lines)");
+            else lpf("\n");
+        }
+    }
+}
+static void lp_bindings(int s, VStage *v, int *idx, int deep) {
+    for (int i = 0; i < v->nsmp; i++) {
+        unsigned u = v->smp[i].unit; int dim = v->smp[i].dim, cnt = u >= 128 ? MX_BX : 1;
+        int dummy = g_dtex[*idx].view == g_dummy.v[dim]; VkImageLayout dl = g_dtex[*idx].layout;
+        Tex *t = NULL; View view; SamplerParams sp;
+        memset(&sp, 0, sizeof sp); memset(&view, 0, sizeof view);
+        int r = u < 32 ? nvn_front_handle(R.tpool, R.spool, R.nvn_tex[s][u], &t, &view, &sp) : 0;
+        *idx += cnt;
+        VTex *vt = (r & 1) && t && !t->dead ? (VTex *)t->vk : NULL;
+        lpf("nvn_vk_lp:   %s sampler %d: unit %u binding %u dim %d shadow %d, bound layout %d%s: ", s ? "fragment" : "vertex", i, u, (unsigned)v->smp[i].binding, dim, (int)v->smp[i].shadow, (int)dl, dummy ? " DUMMY VIEW (reads 0)" : "");
+        if (!vt) { lpf("no texture (handle %llx, result %d)\n", u < 32 ? (unsigned long long)R.nvn_tex[s][u] : 0ULL, r); continue; }
+        int att = R.depth.tex == t ? 2 : 0;
+        for (int k = 0; k < R.ncol; k++) if (R.col[k].tex == t) att = 1;
+        EView e;
+        eview_of(t, vt, &view, &e);
+        lpf("tex %p %dx%d format 0x%x NVN target %d -> VkFormat %d, image %dx%d %d levels %d layers; view levels %d+%d layers %d+%d target %d format 0x%x; layout %d f16 %d decode %d rs %d%s%s | sampler %s min %u mag %u wrap %u %u %u cmode %u cfunc %u reduction %u lod %g..%g bias %g aniso %g\n",
+            (void *)t, t->b.width, t->b.height, (int)t->b.format, (int)t->b.target, (int)vt->fmt, vt->w, vt->h, vt->levels, vt->layers, e.lvl0, e.nlvl, e.lay0, e.nlay, e.target, (unsigned)e.format,
+            (int)vt->layout, vt->f16, vt->decode, vt->rs, att == 1 ? " ALSO A BOUND COLOUR TARGET" : att == 2 ? " ALSO THE BOUND DEPTH TARGET" : "", vt->feedback ? " (feedback)" : "",
+            (r & 2) ? "(handle)" : "(DEFAULT)", sp.min, sp.mag, sp.ws, sp.wt, sp.wr, sp.cmode, sp.cfunc, sp.reduction, sp.lodmin, sp.lodmax, sp.bias, sp.aniso);
+        if (!deep || !s) continue;
+        if (dim == DIM_CUBE || dim == DIM_CUBEA) {
+            int hi = e.lvl0 + 5 < vt->levels - 1 ? e.lvl0 + 5 : vt->levels - 1;      /* the specular cube is read at LOD 5.5 */
+            for (int f = 0; f < 6; f++) { lp_tex(vt, e.lvl0, e.lay0 + f, 0); if (hi != e.lvl0) lp_tex(vt, hi, e.lay0 + f, 0); }
+        } else if (dim == DIM_2DA) { for (int l = 0; l < e.nlay && l < 4; l++) lp_tex(vt, e.lvl0, e.lay0 + l, 0); }
+        else lp_tex(vt, e.lvl0, e.lay0, 1);
+    }
+}
+static void lp_deep_cb(VStage *vs, VStage *fs, const BufRef *bufs) {      /* the fragment cbufs, copied out of the bound buffers */
+    static const struct { uint8_t n; uint16_t a, b; } want[] = {{1, 0, 8}, {4, 164, 164}, {4, 232, 234}, {7, 39, 39}, {9, 128, 183}, {11, 236, 236}, {15, 0, 14}, {15, 288, 299}, {15, 551, 551}};
+    const BufRef *ref[18] = {0};
+    int k = 0;
+    for (unsigned n = 1; n < 18; n++) k += vs->cbufs >> n & 1;
+    for (unsigned n = 0; n < 16; n++) k += vs->ssbos >> n & 1;
+    for (unsigned n = 1; n < 18; n++) if (fs->cbufs >> n & 1) ref[n] = &bufs[k++];
+    VMem sm;
+    VkBuffer sb = vbuf_new(18u * 4096u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &sm);
+    memset(sm.map, 0, 18u * 4096u);
+    pass_end(); cmd_begin();
+    {   VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
+    for (unsigned n = 1; n < 18; n++) if (ref[n] && !ref[n]->zero && ref[n]->size) {
+        VkBufferCopy bc; bc.srcOffset = ref[n]->off; bc.dstOffset = (VkDeviceSize)n * 4096u; bc.size = ref[n]->size < 4096 ? ref[n]->size : 4096;
+        vkCmdCopyBuffer(R.cmd, ref[n]->buf, sb, 1, &bc);
+    }
+    {   VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(R.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
+    cmd_wait_all(); cmd_begin();
+    for (unsigned n = 1; n < 18; n++) {
+        if (!ref[n]) continue;
+        const Range *g = n >= 3 ? &R.ubo[1][n - 3] : NULL;
+        for (size_t w = 0; w < sizeof want / sizeof want[0]; w++) {
+            if (want[w].n != n) continue;
+            lpf("nvn_vk_lp:   GPU fragment cb%u[%u..%u]:", n, want[w].a, want[w].b);
+            for (unsigned i = want[w].a; i <= want[w].b; i++) {
+                if (ref[n]->zero || (uint64_t)i * 4 + 4 > ref[n]->size || i >= 1024) { lpf(" -"); continue; }      /* "-": outside the bound range (robust access reads 0) */
+                float f, gf;
+                memcpy(&f, (const uint8_t *)sm.map + n * 4096u + i * 4u, 4);
+                lpf(" %g", f);
+                if (g && g->addr && (uint64_t)i * 4 + 4 <= g->size) { memcpy(&gf, (const uint8_t *)P(g->addr) + i * 4, 4); if (memcmp(&gf, &f, 4)) lpf("(guest %g)", gf); }
+            }
+            lpf("\n");
+        }
+    }
+    vkDestroyBuffer(V.device, sb, NULL); vmem_free(sm);
+}
+static void lp_draw(VStage *vs, VStage *fs, const BufRef *bufs, unsigned prim) {      /* before the pass is begun: may submit and wait */
+    if (!lp_win()) return;
+    int lit = 0, deep = 0;
+    if (fs) for (int i = 0; i < fs->nsmp; i++) lit |= fs->smp[i].dim == DIM_CUBEA;
+    if (!lit && !g_lp_all) return;
+    if (lit) {
+        int ser = R.prog[1]->serial, j;
+        for (j = 0; j < g_lp_nprog; j++) if (g_lp_progs[j] == ser) break;
+        int isnew = j == g_lp_nprog;
+        if (isnew && g_lp_nprog < 64) g_lp_progs[g_lp_nprog++] = ser;
+        deep = g_lp_ndeep < g_lp_max || (isnew && g_lp_ndeep < g_lp_max + g_lp_deepmax);
+        if (deep) g_lp_ndeep++;
+    }
+    lpf("nvn_vk_lp: draw %lld of frame %lld (pass #%d%s): programs #%d #%d (glsl 0_%016llx / 1_%016llx), prim %u%s%s\n", (long long)R.frame_draws, (long long)nvn_front_frame_next(), g_lp_pass, R.in_pass ? "" : ", or a new pass begun now",
+        R.prog[0]->serial, R.prog[1] ? R.prog[1]->serial : -1, (unsigned long long)vs->hb, fs ? (unsigned long long)fs->hb : 0ULL, prim, lit ? " LIT" : "", deep ? " DEEP" : "");
+    lpf("nvn_vk_lp:   viewport %g %g %g %g (%d) depth range %g %g scissor %d %d %d %d (%d) | blend_on %x chanmask %x logic %u sample mask %x | depth/stencil %llx poly %u %u %u %u depth clamp %d rast discard %d | alpha func %d ref %g\n",
+        R.viewport[0], R.viewport[1], R.viewport[2], R.viewport[3], R.have_viewport, R.drange[0], R.drange[1], R.scissor[0], R.scissor[1], R.scissor[2], R.scissor[3], R.have_scissor,
+        (unsigned)R.blend_on, (unsigned)R.chanmask, (unsigned)R.logic, (unsigned)R.sample_mask, (unsigned long long)R.ds, R.poly[0], R.poly[1], R.poly[2], R.poly[3], R.depth_clamp, R.rast_discard, R.alpha_func, R.alpha_ref);
+    for (int i = 0; i < R.ncol; i++) { Tex *t = R.col[i].tex; VTex *vt = t && !t->dead ? (VTex *)t->vk : NULL;
+        lpf("nvn_vk_lp:   colour %d: tex %p %dx%d format 0x%x VkFormat %d f16 %d level %d | blend bytes %u %u %u %u %u %u\n", i, (void *)t, t ? t->b.width : 0, t ? t->b.height : 0, t ? (int)t->b.format : 0, vt ? (int)vt->fmt : -1, vt ? vt->f16 : 0,
+            target_level(&R.col[i]), R.blend[i][0], R.blend[i][1], R.blend[i][2], R.blend[i][3], R.blend[i][4], R.blend[i][5]); }
+    if (R.depth.tex) { Tex *t = R.depth.tex; VTex *vt = !t->dead ? (VTex *)t->vk : NULL; lpf("nvn_vk_lp:   depth: tex %p %dx%d format 0x%x VkFormat %d level %d\n", (void *)t, t->b.width, t->b.height, (int)t->b.format, vt ? (int)vt->fmt : -1, target_level(&R.depth)); }
+    lp_bufs(vs, fs, bufs);
+    int sb = g_lp_busy, idx = 0;
+    g_lp_busy = 1;
+    lp_bindings(0, vs, &idx, 0);
+    if (fs) lp_bindings(1, fs, &idx, deep);
+    if (deep && fs) lp_deep_cb(vs, fs, bufs);
+    g_lp_busy = sb;
+    fflush(stdout);
+}
 static int draw_prepare(unsigned prim) {
     if (g_vk_exiting || vk_nodraw()) return 0;
+    if (g_lp_npend) lp_process();                  /* TEST: TOMO_VK_LITPROBE: targets queued at the end of their pass */
     if (g_flk_log) flk_log_draw();
     if (g_fastdraw < 0) g_fastdraw = getenv("SSBU_VK_FASTDRAW") ? atoi(getenv("SSBU_VK_FASTDRAW")) : 1;
     const int fast = g_fastdraw == 1 || (g_fastdraw == 2 && !((nvn_front_frame_next() / 300) & 1));
@@ -3613,6 +3901,7 @@ static int draw_prepare(unsigned prim) {
     if (nvn_front_draw_tag()) { memcpy(g_dt_voff, voff, sizeof g_dt_voff); memcpy(g_dt_vb, vbufs, sizeof g_dt_vb); }      /* round 17, test (SSBU_DRAWTAG) */
     R.cb_draws += from_cb;
     DPROF(2);
+    lp_draw(vs, fs, bufs, prim);                   /* TEST: TOMO_VK_LITPROBE (before the pass is begun: it may submit and wait) */
     /* 3. pass and pipeline */
     if (!pass_begin()) return 0;
     PKey k;
@@ -4230,6 +4519,7 @@ static void exec(const Cmd *m, int depth) {
                 R.col[0].view.set, R.col[0].view.format, R.col[0].view.lvl0, R.col[0].view.nlvl, R.col[0].view.lay0, R.col[0].view.nlay, nc[0].view.set, nc[0].view.format, nc[0].view.lvl0, nc[0].view.nlvl, nc[0].view.lay0, nc[0].view.nlay); }
         }
         pass_end();
+        if (g_lp_npend) lp_process();              /* TEST: TOMO_VK_LITPROBE: the pass just ended, read back before the targets change */
         for (int i = 0; i < R.ncol; i++) if (R.col[i].tex && R.col[i].tex->vk) { ((VTex *)R.col[i].tex->vk)->feedback = 0; ((VTex *)R.col[i].tex->vk)->shadow_ok = 0; }
         if (R.depth.tex && R.depth.tex->vk) { ((VTex *)R.depth.tex->vk)->feedback = 0; ((VTex *)R.depth.tex->vk)->shadow_ok = 0; }
         for (int i = 0; i < nn; i++) if (nc[i].tex) vt_f16_target(nc[i].tex);      /* TOMO_VK_F16RT (the pass has ended) */
