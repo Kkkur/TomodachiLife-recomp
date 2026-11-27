@@ -12,6 +12,12 @@
 #include <stdarg.h>
 #include <math.h>
 #include "tex_decode.h"
+#include "fpexact.h"                               /* f32_to_half / half_to_f32 (TOMO_VK_F16RT) */
+static uint16_t f16_sat(float v) {                 /* 32-bit -> 16-bit float, round to nearest even; finite values past 65504 are clamped to it */
+    uint16_t h = f32_to_half(v);
+    if ((h & 0x7fff) == 0x7c00 && isfinite(v)) h = (uint16_t)((h & 0x8000) | 0x7bff);
+    return h;
+}
 static int have_targets_live(void);
 
 #define VKD(X) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindBufferMemory) X(vkMapMemory) \
@@ -92,6 +98,7 @@ static int vk_gpl_mode(void) {
 }
 
 /* ---------------------------------------------------------------- device features */
+static VkFormat tex_vkfmt(int nf, int *expand, int *decode);
 static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties *dext, uint32_t ndext) {
     void **tail;
     vkGetPhysicalDeviceFeatures2 = vk_sym("vkGetPhysicalDeviceFeatures2");
@@ -169,6 +176,29 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
     di->enabledExtensionCount = D.next; di->ppEnabledExtensionNames = D.exts; di->pNext = &D.f2;
     printf("nvn_vk: features: vertex input dynamic %d, custom border colour %d, provoking vertex last %d, 8-bit indices %d, list restart %d, ASTC %d, depth clamp %d, wide lines %d, robust buffers %d\n",
            D.has_vids, D.has_cbc, D.has_pv, D.has_iu8, D.has_plr, (int)D.f2.features.textureCompressionASTC_LDR, (int)D.f2.features.depthClamp, (int)D.f2.features.wideLines, (int)D.f2.features.robustBufferAccess);
+    {   /* Mali render bugs: every texture format of the table that lacks a feature on this GPU */
+        int nbad = 0;
+        for (int nf = 0x01; nf <= 0x9C; nf++) {
+            int ex, dec;
+            VkFormat f = tex_vkfmt(nf, &ex, &dec);
+            if (!f) continue;
+            VkFormatProperties p; memset(&p, 0, sizeof p);
+            vkGetPhysicalDeviceFormatProperties(V.gpu, f, &p);
+            VkFlags o = p.optimalTilingFeatures;
+            int depth = f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_X8_D24_UNORM_PACK32 || f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT;
+            int comp = dec || (f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
+            char miss[160] = "";
+            if (!(o & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) strcat(miss, " SAMPLED");
+            if (!(o & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) strcat(miss, " FILTER_LINEAR");
+            if (!comp && !depth && !(o & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) strcat(miss, " COLOR_ATTACHMENT");
+            if (!comp && !depth && !(o & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)) strcat(miss, " BLEND");
+            if (depth && !(o & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) strcat(miss, " DEPTH_ATTACHMENT");
+            if (!(o & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) strcat(miss, " BLIT_SRC");
+            if (!comp && !(o & VK_FORMAT_FEATURE_BLIT_DST_BIT)) strcat(miss, " BLIT_DST");
+            if (miss[0]) { printf("nvn_vk_fmt: NVN format 0x%x -> VkFormat %d lacks:%s\n", nf, (int)f, miss); nbad++; }
+        }
+        printf("nvn_vk_fmt: %d texture formats lack a feature on this GPU (UINT / SINT formats never filter or blend: expected)\n", nbad);
+    }
 }
 
 /* ---------------------------------------------------------------- memory: 64 MB blocks per memory type and class, first fit */
@@ -617,6 +647,7 @@ struct VTex {
     VTex *shadow; int shadow_ok;                   /* 2026-10-21 (AMD render bugs): a copy of this depth target for the shaders that sample it while it is bound (depth_copy_on) */
     VkBuffer bk; VMem bk_mem; uint32_t bk_ok;      /* decode 2 (no BC textures on the GPU): the blocks the GPU wrote into layer 0's levels (bit = level), for copy-backs (bk_level) */
     uint32_t ci_type, ci_usage, ci_flags; int nfmt; /* what it was made with (the image pool, vpool_take) */
+    int f16;                                       /* TOMO_VK_F16RT: a 32-bit float render target made 16-bit float (this GPU cannot blend 32-bit float) */
 };
 /* ---- Track O: internal resolution scale (graphics.ini resolution_scale; SSBU_VK_SCALE wins; plan\phases\O1_options.md, session 7).
  * A texture of the screen class (2D, one layer, attachable, the game's size exactly 1920x1080 >> k, k = 0..6) gets an image
@@ -918,6 +949,13 @@ static void vt_put(Tex *t, int level, int layer, int w, int h, int d, const void
     VTex *vt = g_put_vt;
     uint8_t *tmp = NULL;
     if (level >= vt->levels) return;
+    if (vt->f16) {                                 /* TOMO_VK_F16RT: the game's 32-bit floats -> 16-bit floats, packed tight */
+        size_t n = (size_t)w * (size_t)(vt->bpb / 2), rows = (size_t)h * (size_t)d, stride = row_stride ? (size_t)row_stride : n * 4;
+        if (!n || !rows || (rows - 1) * stride + n * 4 > size) { static int k; if (k++ < 5) printf("nvn_vk: an upload of %dx%dx%d into a 16-bit float texture (TOMO_VK_F16RT) has %zu bytes: too few; not uploaded\n", w, h, d, size); return; }
+        uint16_t *o = malloc(rows * n * 2);
+        for (size_t y = 0; y < rows; y++) for (size_t i = 0; i < n; i++) { float f; memcpy(&f, (const uint8_t *)data + y * stride + i * 4, 4); o[y * n + i] = f16_sat(f); }
+        tmp = (uint8_t *)o; data = tmp; size = rows * n * 2; row_stride = 0;
+    }
     if (vt->decode == 2) {                         /* BC blocks for bc_decode.comp, in one piece of the ring (a wrap first decodes what is queued) */
         int codec = bcd_codec(t->b.format), bpb = codec == 1 || codec == 2 || codec == 5 || codec == 6 ? 8 : 16;
         if (vt->is3d || (uint32_t)layer >= (uint32_t)vt->layers) { if (vt->is3d) nvn_vk_missing("a 3D BC texture on a GPU without BC textures"); return; }
@@ -1139,6 +1177,25 @@ static LONG64 g_ta_n, g_ta_bytes, g_ta_tk, g_ta_max_tk, g_late_n, g_late_tk, g_l
 static int g_up_fr_n, g_ta_inside;
 static volatile LONG g_in_fight;                   /* nvn_vk_m4.c (included further down) */
 static void alias_inherit_vk(Tex *t);
+uint64_t nvn_pool_flags_of(uint64_t pool);
+/* Mali render bugs: R32F / RG32F / RGBA32F have no blending on Mali. Such a texture is remade 16-bit float when the game first
+ * sets it as a colour target (vt_f16_target); only sampled, it keeps 32 bits. Uploads into it are converted to 16-bit float,
+ * read-backs to 32-bit (vt_put, write_region, read_region). TOMO_VK_F16RT = mask: 1 R32F, 2 RG32F, 4 RGBA32F (default 4, 0 off). */
+static int g_make_f16;                             /* set by vt_f16_target around the vt_get2 that remakes the image */
+static int f16_rt_ok(Tex *t, VkFormat f) {
+    static int mask = -1;
+    static signed char ok[3] = {-1, -1, -1};
+    if (mask < 0) { const char *e = getenv("TOMO_VK_F16RT"); mask = e && e[0] ? atoi(e) : 4; }
+    int bit = f == VK_FORMAT_R32_SFLOAT ? 1 : f == VK_FORMAT_R32G32_SFLOAT ? 2 : f == VK_FORMAT_R32G32B32A32_SFLOAT ? 4 : 0;
+    if (!(mask & bit) || t->b.packaged || t->b.samples > 1) return 0;
+    if (ok[bit >> 1] < 0) {
+        VkFormat h = bit == 1 ? VK_FORMAT_R16_SFLOAT : bit == 2 ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT;
+        ok[bit >> 1] = (signed char)(!fmt_supported(f, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) && fmt_supported(f, VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+                       fmt_supported(h, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT));
+    }
+    return ok[bit >> 1];
+}
+static int f16_rt_wanted(Tex *t, VkFormat f) { return g_make_f16 && f16_rt_ok(t, f); }
 static VTex *vt_get2(Tex *t, int sync) {
     VTex *vt = t->vk;
     const int made = !vt;
@@ -1153,6 +1210,10 @@ static VTex *vt_get2(Tex *t, int sync) {
         vt->fmt = tex_vkfmt(b->format, &vt->expand, &vt->decode);
         if (!vt->fmt || !nvn_front_fmt(b->format, &f)) { static char msg[80]; snprintf(msg, sizeof msg, "texture format 0x%x", b->format); nvn_vk_missing(msg); vt->fmt = VK_FORMAT_R8G8B8A8_UNORM; nvn_front_fmt(0x25, &f); }
         vt->bpb = vt->decode ? 4 : vt->expand ? f.bpb / 3 * 4 : f.bpb; vt->bw = vt->decode ? 1 : f.bw; vt->bh = vt->decode ? 1 : f.bh;
+        if (!vt->decode && !vt->expand && f16_rt_wanted(t, vt->fmt)) {
+            vt->fmt = vt->fmt == VK_FORMAT_R32_SFLOAT ? VK_FORMAT_R16_SFLOAT : vt->fmt == VK_FORMAT_R32G32_SFLOAT ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT;
+            vt->bpb /= 2; vt->f16 = 1;
+        }
         vt->aspect = fmt_aspect(vt->fmt);
         vt->w = b->width > 0 ? b->width : 1; vt->h = b->height > 0 ? b->height : 1; vt->d = b->depth > 0 ? b->depth : 1;
         vt->levels = nvn_front_tex_levels(t); vt->layers = nvn_front_tex_layers(t); vt->samples = b->samples > 1 ? b->samples : 1; vt->is3d = b->target == 2;
@@ -1173,6 +1234,7 @@ static VTex *vt_get2(Tex *t, int sync) {
         ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         int can_color = vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT && f.kind != 4 && !vt->decode && fmt_supported(vt->fmt, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
         if (can_color) ci.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        else if (vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT && f.kind != 4 && !vt->decode) { static uint8_t said[256]; if (!said[b->format & 255]++) printf("nvn_vk: texture format 0x%x (VkFormat %d) cannot be a colour target on this GPU: drawing into it is undefined\n", b->format, (int)vt->fmt); }
         if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT) ci.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         if (vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT) ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         if (vt->is3d && can_color) ci.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;      /* a slice as a render target: a 2D view of it */
@@ -1232,6 +1294,32 @@ static VTex *vt_get2(Tex *t, int sync) {
     return vt;
 }
 static VTex *vt_get(Tex *t) { return vt_get2(t, 1); }
+/* TOMO_VK_F16RT: a 32-bit float texture set as a colour target is remade 16-bit float; its texels go over in a blit (which
+ * converts). The old image goes to the pool or the garbage list, as in vk_drop. Called with no pass open. */
+static void vt_f16_target(Tex *t) {
+    VTex *old = t->vk, *vt;
+    int ex = 0, dec = 0;
+    VkFormat f = old ? old->fmt : tex_vkfmt(t->b.format, &ex, &dec);
+    if ((old && (old->f16 || old->decode || old->expand || old->samples > 1)) || ex || dec || !f16_rt_ok(t, f)) return;
+    t->vk = NULL;
+    g_make_f16 = 1; vt = vt_get2(t, 0); g_make_f16 = 0;
+    { static LONG64 n; if (n++ < 10) printf("nvn_vk: texture %dx%d format 0x%x (VkFormat %d) set as a colour target this GPU cannot blend: made 16-bit float (TOMO_VK_F16RT)%s\n", t->b.width, t->b.height, t->b.format, (int)f, old ? ", texels blitted over" : ""); }
+    if (!old) return;
+    cmd_begin();
+    vt_layout(old, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    image_barrier(vt->img, vt->aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);      /* after its clear */
+    for (int l = 0; l < vt->levels && l < old->levels; l++) {
+        VkImageBlit b;
+        memset(&b, 0, sizeof b);
+        b.srcSubresource.aspectMask = b.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        b.srcSubresource.mipLevel = b.dstSubresource.mipLevel = (uint32_t)l;
+        b.srcSubresource.layerCount = b.dstSubresource.layerCount = (uint32_t)(vt->is3d ? 1 : vt->layers);
+        b.srcOffsets[1].x = b.dstOffsets[1].x = lvl_(vt->w, l); b.srcOffsets[1].y = b.dstOffsets[1].y = lvl_(vt->h, l); b.srcOffsets[1].z = b.dstOffsets[1].z = vt->is3d ? lvl_(vt->d, l) : 1;
+        vkCmdBlitImage(R.cmd, old->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+    }
+    if (!vpool_put(old, t)) garbage_add(old);
+}
 /* Textures of one shape over the same memory (nvn_gl.c rt_alias_note and the rules after it): on the console they are one
  * memory; here each texture object has an image of its own, so the one shown, sampled or copied from takes the texels of the
  * one drawn into last. Without this the game's whole picture stayed black on Vulkan. TOMO_VK_ALIAS=0: off (test). */
@@ -1374,7 +1462,7 @@ static VkImageView vt_view(VTex *vt, const EView *e, int dim, int attach) {
     int ex, dec;
     n->e = *e; n->vtype = dim; n->attach = attach;
     ci.image = vt->img; ci.format = vt->fmt;
-    if (e->format != vt->t->b.format && vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT && vt->decode != 1 && !vt->expand) { VkFormat f = tex_vkfmt(e->format, &ex, &dec); if (f && !ex && dec == vt->decode && fmt_aspect(f) == VK_IMAGE_ASPECT_COLOR_BIT) ci.format = f; }      /* decode 2: BC as BC (RGBA8 as RGBA8) */
+    if (e->format != vt->t->b.format && vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT && vt->decode != 1 && !vt->expand && !vt->f16) { VkFormat f = tex_vkfmt(e->format, &ex, &dec); if (f && !ex && dec == vt->decode && fmt_aspect(f) == VK_IMAGE_ASPECT_COLOR_BIT) ci.format = f; }      /* decode 2: BC as BC (RGBA8 as RGBA8) */
     if (attach) {
         ci.viewType = VK_IMAGE_VIEW_TYPE_2D; ci.subresourceRange.aspectMask = vt->aspect;
         ci.subresourceRange.baseMipLevel = (uint32_t)e->lvl0; ci.subresourceRange.levelCount = 1; ci.subresourceRange.baseArrayLayer = (uint32_t)e->lay0; ci.subresourceRange.layerCount = 1;      /* 3D: the slice (2D-array compatible image) */
@@ -2342,6 +2430,20 @@ static int resmemo_on(void) {
     if (mode < 0) mode = getenv("SSBU_VK_RESMEMO") ? atoi(getenv("SSBU_VK_RESMEMO")) : 1;
     return mode == 1 || (mode == 2 && !((nvn_front_frame_next() / 300) & 1));
 }
+/* Mali render bugs: a format without linear filtering on this GPU sampled linearly is undefined: such samplers are made
+ * nearest (mip mode nearest, no anisotropy). Asked once per VkFormat. */
+static void smp_fit_format(SamplerParams *sp, VkFormat f, int nf) {
+    static int8_t lin[256];                          /* 0 not asked, 1 filters, 2 does not */
+    if ((unsigned)f >= 256) return;
+    if (!lin[f]) {
+        lin[f] = fmt_supported(f, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? 1 : 2;
+        if (lin[f] == 2) printf("nvn_vk: format 0x%x (VkFormat %d) has no linear filtering on this GPU: its samplers are made nearest\n", nf, (int)f);
+    }
+    if (lin[f] == 1 || (!sp->mag && (sp->min == 0 || sp->min == 2))) return;
+    static LONG64 n;
+    if (n++ < 8) printf("nvn_vk: a linear sampler on format 0x%x (VkFormat %d) made nearest (min %d mag %d)\n", nf, (int)f, sp->min, sp->mag);
+    sp->mag = 0; sp->min = sp->min >= 2 && sp->min < 6 ? 2 : 0; sp->aniso = 1.0f;
+}
 static void resolve_sampler(int s, VStage *v, int i) {
     unsigned u = v->smp[i].unit;
     Tex *t = NULL;
@@ -2351,7 +2453,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
     RsMemo *rm = NULL;
     if (rm_nh && !D.has_ckpt && resmemo_on()) {
         rm = &g_rsm[((rm_nh * 0x9E3779B97F4A7C15ULL) >> 52) ^ (unsigned)v->smp[i].dim];
-        if (rm->gen == R.gen && rm->nh == rm_nh && rm->dim == (int)v->smp[i].dim && rm->tp == R.tpool && rm->sp == R.spool && rm->vt->layout == rm->layout && !rm->t->alias_from && R.depth.tex != rm->t) {
+        if (rm->gen == R.gen && rm->nh == rm_nh && rm->dim == (int)v->smp[i].dim && rm->tp == R.tpool && rm->sp == R.spool && rm->t->vk == rm->vt && rm->vt->layout == rm->layout && !rm->t->alias_from && R.depth.tex != rm->t) {
             int at = 0;
             for (int k = 0; k < R.ncol; k++) at |= R.col[k].tex == rm->t;
             if (!at) { g_dtex[g_ndtex].view = rm->view; g_dtex[g_ndtex].smp = rm->smp; g_dtex[g_ndtex].layout = rm->layout; g_ndtex++; return; }
@@ -2371,6 +2473,7 @@ static void resolve_sampler(int s, VStage *v, int i) {
     if (r & 1) {
         if (t->alias_from) alias_refresh_vk(t, 0);
         VTex *vt = vt_get(t);
+        if (r & 2) smp_fit_format(&sp, vt->fmt, t->b.format);
         EView e;
         int attached = R.depth.tex == t, dim = v->smp[i].dim;
         for (int k = 0; k < R.ncol; k++) attached |= R.col[k].tex == t;
@@ -3660,7 +3763,7 @@ static int pkey_targets_of(PKey *k, int ncol, const TargetRef *col, const Target
         int ex, dec;
         if (!vt) { all = 0; continue; }
         VkFormat f = vt->fmt;
-        if ((col[i].view.set & 0x84) == 0x84 && col[i].view.format) { VkFormat f2 = tex_vkfmt(col[i].view.format, &ex, &dec); if (f2 && !ex && !dec) f = f2; }
+        if (!vt->f16 && (col[i].view.set & 0x84) == 0x84 && col[i].view.format) { VkFormat f2 = tex_vkfmt(col[i].view.format, &ex, &dec); if (f2 && !ex && !dec) f = f2; }
         k->cfmt[i] = (int32_t)f; k->samples = (uint8_t)vt->samples;
     }
     if (depth->tex) { VTex *vt = depth->tex->vk; if (!vt) all = 0; else { k->dfmt = (int32_t)vt->fmt; k->samples = (uint8_t)vt->samples; } }
@@ -3762,15 +3865,25 @@ static void write_region(Tex *t, const View *vp, const int *r, const void *data,
     if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT || vt->decode || vt->expand) { nvn_vk_missing("CopyBufferToTexture / WriteTexels into a depth, ASTC-decoded or 3-component texture"); return; }
     int level = (v.set & 0x81) == 0x81 ? v.lvl0 : 0, layer = (v.set & 0x82) == 0x82 ? v.lay0 : 0, depth = r[5] > 0 ? r[5] : 1;
     if (t->b.target != 2 && t->b.target != 4 && t->b.target != 9 && t->b.target != 8) layer = 0; else if (t->b.target != 2) layer += r[2];
+    uint8_t *f16tmp = NULL;
+    if (vt->f16) {                                 /* TOMO_VK_F16RT: the game's 32-bit floats at its strides -> 16-bit floats packed tight */
+        size_t nz = vt->is3d ? (size_t)depth : 1, n = (size_t)(r[3] > 0 ? r[3] : 0) * (size_t)(vt->bpb / 2), rows = r[4] > 0 ? (size_t)r[4] : 0;
+        size_t tb = (size_t)vt->bpb * 2, pitch = row_stride > 0 ? (size_t)row_stride / tb * tb : n * 4;
+        size_t ipitch = image_stride > 0 && row_stride > 0 ? (size_t)(image_stride / row_stride) * pitch : pitch * rows;
+        uint16_t *o = malloc(nz * rows * n * 2 + 2);
+        for (size_t z = 0; z < nz; z++) for (size_t y = 0; y < rows; y++) for (size_t i = 0; i < n; i++) { float f; memcpy(&f, (const uint8_t *)data + z * ipitch + y * pitch + i * 4, 4); o[(z * rows + y) * n + i] = f16_sat(f); }
+        f16tmp = (uint8_t *)o; data = f16tmp; row_stride = image_stride = 0;
+    }
     /* the texels go into the stream ring packed tight (see copy_layout); only the slices the copy takes (one layer) */
     CopyLayout L;
     copy_layout(vt, r, row_stride, image_stride, vt->is3d ? depth : 1, &L);
-    if (!L.size) { t->gpu_written = 1; t->uploaded = 1; return; }      /* an empty region: no zero-extent copy is recorded (invalid in Vulkan); the texture's flags as before */
+    if (!L.size) { free(f16tmp); t->gpu_written = 1; t->uploaded = 1; return; }      /* an empty region: no zero-extent copy is recorded (invalid in Vulkan); the texture's flags as before */
     uint64_t off = ring_raw(L.direct ? data : NULL, L.size);      /* may submit what was recorded so far */
     if (!L.direct) {                               /* strides not tight: the rows are packed straight into the ring (no temporary) */
         uint8_t *dst = (uint8_t *)R.ring_mem.map + off;
         for (int z = 0; z < L.nz; z++) for (uint64_t y = 0; y < L.nrows; y++) memcpy(dst + (z * L.nrows + y) * L.rowb, (const uint8_t *)data + z * L.ipitch + y * L.pitch, (size_t)L.rowb);
     }
+    free(f16tmp);
     pass_end(); cmd_begin();
     if (vt->rs) { rs_upload(vt, level, layer, off, 0, 0, r[0], r[1], r[3], r[4]); t->gpu_written = 1; t->uploaded = 1; return; }      /* track O (packed data: tight) */
     vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -3805,7 +3918,7 @@ static size_t read_region(Tex *t, const View *vp, const int *r, void *out, int64
     if (vt->aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) { nvn_vk_missing("ReadTexels / CopyTextureToBuffer of a combined depth-stencil texture"); return 0; }
     int level = vp && (vp->set & 0x81) == 0x81 ? vp->lvl0 : 0, layer = vp && (vp->set & 0x82) == 0x82 ? vp->lay0 : 0, depth = r[5] > 0 ? r[5] : 1;
     CopyLayout L;                                  /* PR #31: the copy lands packed; its rows are laid out at the game's strides below */
-    copy_layout(vt, r, row_stride, image_stride, depth, &L);
+    copy_layout(vt, r, vt->f16 ? 0 : row_stride, vt->f16 ? 0 : image_stride, depth, &L);      /* TOMO_VK_F16RT: lands packed 16-bit, expanded below */
     uint64_t size = L.size;
     if (!size) return 0;
     VMem mem;
@@ -3847,7 +3960,13 @@ static size_t read_region(Tex *t, const View *vp, const int *r, void *out, int64
     }
     if (was != VK_IMAGE_LAYOUT_UNDEFINED) vt_layout(vt, was);
     cmd_wait_all();
-    if (L.direct) memcpy(out, mem.map, (size_t)size);
+    if (vt->f16) {                                 /* TOMO_VK_F16RT: 16-bit floats packed tight -> the game's 32-bit floats at its strides */
+        size_t n = (size_t)L.rowb / 2, tb = (size_t)vt->bpb * 2, pitch = row_stride > 0 ? (size_t)row_stride / tb * tb : n * 4;
+        size_t ipitch = image_stride > 0 && row_stride > 0 ? (size_t)(image_stride / row_stride) * pitch : pitch * (size_t)L.nrows;
+        const uint16_t *s16 = mem.map;
+        for (size_t z = 0; z < (size_t)L.nz; z++) for (size_t y = 0; y < L.nrows; y++) for (size_t i = 0; i < n; i++) { float f = half_to_f32(s16[(z * L.nrows + y) * n + i]); memcpy((uint8_t *)out + z * ipitch + y * pitch + i * 4, &f, 4); }
+        L.span = L.nrows ? (uint64_t)((size_t)(L.nz - 1) * ipitch + (size_t)(L.nrows - 1) * pitch + n * 4) : 0;
+    } else if (L.direct) memcpy(out, mem.map, (size_t)size);
     else for (int z = 0; z < L.nz; z++) for (uint64_t y = 0; y < L.nrows; y++) memcpy((uint8_t *)out + z * L.ipitch + y * L.pitch, (const uint8_t *)mem.map + (z * L.nrows + y) * L.rowb, (size_t)L.rowb);      /* only the texel rows: the gaps between them stay the game's */
     vkDestroyBuffer(V.device, buf, NULL); vmem_free(mem);
     R.readbacks++;
@@ -4097,6 +4216,7 @@ static void exec(const Cmd *m, int depth) {
         pass_end();
         for (int i = 0; i < R.ncol; i++) if (R.col[i].tex && R.col[i].tex->vk) { ((VTex *)R.col[i].tex->vk)->feedback = 0; ((VTex *)R.col[i].tex->vk)->shadow_ok = 0; }
         if (R.depth.tex && R.depth.tex->vk) { ((VTex *)R.depth.tex->vk)->feedback = 0; ((VTex *)R.depth.tex->vk)->shadow_ok = 0; }
+        for (int i = 0; i < nn; i++) if (nc[i].tex) vt_f16_target(nc[i].tex);      /* TOMO_VK_F16RT (the pass has ended) */
         memcpy(R.col, nc, sizeof R.col); R.depth = nd;
         R.ncol = nn; R.have_targets = nn > 0 || nd.tex != NULL;
         R.dyn_dirty = 1;                           /* default viewport / scissor follow the target size */
@@ -4588,6 +4708,9 @@ static void present_flush(void) {
     VkPresentInfoKHR pr = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pr.waitSemaphoreCount = 1; pr.pWaitSemaphores = &g_pend.rend; pr.swapchainCount = 1; pr.pSwapchains = &g_pend.sc; pr.pImageIndices = &g_pend.index;
     VkResult r = vkQueuePresentKHR(V.queue, &pr);
+#ifdef __ANDROID__
+    if (r == VK_SUBOPTIMAL_KHR) r = VK_SUCCESS;     /* Android: only the panel's turn differs from preTransform; the compositor turns the picture */
+#endif
     display_present_done(g_pend.fight);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || g_pend.suboptimal) g_pend.recreate = 1;
     else vk_ok("vkQueuePresentKHR", r);
@@ -4855,7 +4978,11 @@ swap: ;
     tp[7] = tk();
     if (!ok) { InterlockedIncrement64(&g_vk_skipped); cmd_submit(NULL, NULL); }
     else {
+#ifdef __ANDROID__
+        int suboptimal = 0;      /* Android: SUBOPTIMAL only means preTransform is not the panel's turn (nvn_vk.c swapchain_create) */
+#else
         int suboptimal = r == VK_SUBOPTIMAL_KHR;
+#endif
         VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         {   /* session 11: the semaphore a present waits for is one PER SWAPCHAIN IMAGE (validation run s11v3, twice in 9,783
              * frames: VUID-vkQueueSubmit-pSignalSemaphores-00067, "may still be in use by the swapchain", when the driver
@@ -4917,6 +5044,9 @@ swap: ;
             r = VK_SUCCESS;
         } else {
         r = vkQueuePresentKHR(V.queue, &pr);
+#ifdef __ANDROID__
+        if (r == VK_SUBOPTIMAL_KHR) r = VK_SUCCESS;
+#endif
         if (!progress) display_present_done(g_in_fight);
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || suboptimal) { cmd_wait_all(); swapchain_destroy(); InterlockedIncrement64(&g_vk_recreated); }
         else vk_ok("vkQueuePresentKHR", r);

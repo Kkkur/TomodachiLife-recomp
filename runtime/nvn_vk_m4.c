@@ -325,7 +325,7 @@ static VStage *stage_ensure(const SSrc *src, uint64_t hb, const uint32_t *key, u
  * default: the picture is wrong for the frames in which something is left out. */
 static int skip_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("SSBU_VK_NOHOLD"); on = e ? atoi(e) != 0 : gfx_options()->shader_skip; } return on; }
 static int fight_recent(void);
-static int skip_active(void) { return skip_on() && fight_recent(); }
+static int skip_active(void) { return skip_on(); }
 static LONG64 g_skip_n, g_skip_frames, g_skip_fr_n, g_skip_stage, g_skip_pipe;
 static int g_skip_flag;                            /* set by vstage_get when it returned NULL because the stage is being made */
 static void skip_queue_stage(const SSrc *src, const uint32_t *key, uint32_t fo);
@@ -823,6 +823,13 @@ static double pipe_build(Pipe *p) {
         ba[i].blendEnable = k->blend_on >> i & 1; ba[i].colorWriteMask = D.has_eds3 ? 15 : (k->chanmask >> (i * 4)) & 15;
         ba[i].srcColorBlendFactor = blend_factor(b[0]); ba[i].dstColorBlendFactor = blend_factor(b[1]); ba[i].srcAlphaBlendFactor = blend_factor(b[2]); ba[i].dstAlphaBlendFactor = blend_factor(b[3]);
         ba[i].colorBlendOp = blend_op(b[4]); ba[i].alphaBlendOp = blend_op(b[5]);
+        if (ba[i].blendEnable && k->cfmt[i] > 0 && k->cfmt[i] < 256 && !fmt_supported((VkFormat)k->cfmt[i], VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)) {      /* Mali render bugs: undefined result */
+            static volatile LONG64 said[256];
+            if (!InterlockedExchange64(&said[k->cfmt[i]], 1))
+                printf("nvn_vk: BLENDING into colour target %d of VkFormat %d, which this GPU cannot blend (result undefined): colour src %d dst %d op %d, alpha src %d dst %d op %d, write mask %x, vertex code %016llx, fragment code %016llx\n",
+                       i, (int)k->cfmt[i], (int)ba[i].srcColorBlendFactor, (int)ba[i].dstColorBlendFactor, (int)ba[i].colorBlendOp, (int)ba[i].srcAlphaBlendFactor, (int)ba[i].dstAlphaBlendFactor, (int)ba[i].alphaBlendOp,
+                       (unsigned)ba[i].colorWriteMask, (unsigned long long)p->vs->hb, (unsigned long long)(p->fs ? p->fs->hb : 0));
+        }
     }
     VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = k->ncolor; cb.pAttachments = ba;
@@ -1046,6 +1053,7 @@ static Pipe *pipe_get(const PKey *k, VStage *vs, VStage *fs) {
     if (mine) {
         t0 = tk();
         g_render_tid = GetCurrentThreadId();
+        printf("nvn_vk: building pipeline at a draw: frame %lld, vertex code %016llx, fragment code %016llx, topology class %d, %d colour (format %d), depth %d\n", (long long)nvn_front_frame_next(), (unsigned long long)vs->hb, (unsigned long long)(fs ? fs->hb : 0), k->topo_class, k->ncolor, k->cfmt[0], k->dfmt); fflush(stdout);
         double ms = pipe_build(p);
         LONG64 dt = tk() - t0;
         g_tm[5] += dt;
@@ -1072,6 +1080,7 @@ static int compute_pipe_ensure(VStage *v) {
     else if (v->cp_state == 1) { how = 2; while (v->cp_state < 2) WD_SLEEP(&g_sh_cv, &g_sh_lock, INFINITE); }
     LeaveCriticalSection(&g_sh_lock);
     if (how == 1) {
+        printf("nvn_vk: building compute pipeline: code %016llx\n", (unsigned long long)v->hb); fflush(stdout);
         compute_pipe_make(v);
         EnterCriticalSection(&g_sh_lock);
         v->cp_state = 2;
