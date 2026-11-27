@@ -176,6 +176,12 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
     di->enabledExtensionCount = D.next; di->ppEnabledExtensionNames = D.exts; di->pNext = &D.f2;
     printf("nvn_vk: features: vertex input dynamic %d, custom border colour %d, provoking vertex last %d, 8-bit indices %d, list restart %d, ASTC %d, depth clamp %d, wide lines %d, robust buffers %d\n",
            D.has_vids, D.has_cbc, D.has_pv, D.has_iu8, D.has_plr, (int)D.f2.features.textureCompressionASTC_LDR, (int)D.f2.features.depthClamp, (int)D.f2.features.wideLines, (int)D.f2.features.robustBufferAccess);
+    {   VkPhysicalDeviceSubgroupProperties sg = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &sg; { PFN_vkGetPhysicalDeviceProperties2 gp2 = (PFN_vkGetPhysicalDeviceProperties2)vk_sym("vkGetPhysicalDeviceProperties2"); if (gp2) gp2(V.gpu, &p2); }
+        printf("nvn_vk_sg: subgroup size %u (the console's warp: 32), stages 0x%x, operations 0x%x (shuffle 0x10, relative 0x20, quad 0x80), quad ops in all stages %d\n",
+               sg.subgroupSize, (unsigned)sg.supportedStages, (unsigned)sg.supportedOperations, (int)sg.quadOperationsInAllStages);
+    }
     {   /* Mali render bugs: every texture format of the table that lacks a feature on this GPU */
         int nbad = 0;
         for (int nf = 0x01; nf <= 0x9C; nf++) {
@@ -3487,8 +3493,9 @@ static uint8_t g_fd_list[sizeof g_dtex];
 static int g_flk_log;
 static void flk_log_draw(void) {
     Tex *c0 = R.ncol ? R.col[0].tex : NULL, *d = R.depth.tex;
-    printf("draw: frame %lld target %p %dx%d format 0x%x depth %p vs #%d fs #%d textures:", (long long)nvn_front_frame_next(), c0 ? (void *)c0->mem : NULL, c0 ? c0->b.width : 0, c0 ? c0->b.height : 0, c0 ? (int)c0->b.format : 0,
-           d ? (void *)d->mem : NULL, R.prog[0] ? R.prog[0]->serial : -1, R.prog[1] ? R.prog[1]->serial : -1);
+    VStage *vs0 = R.prog[0] ? R.prog[0]->st[0].vk : NULL, *fs0 = R.prog[1] ? R.prog[1]->st[1].vk : NULL;      /* the codes of the L1 / mx_stat lines */
+    printf("draw: frame %lld target %p %dx%d format 0x%x depth %p vs #%d fs #%d (codes %016llx %016llx) textures:", (long long)nvn_front_frame_next(), c0 ? (void *)c0->mem : NULL, c0 ? c0->b.width : 0, c0 ? c0->b.height : 0, c0 ? (int)c0->b.format : 0,
+           d ? (void *)d->mem : NULL, R.prog[0] ? R.prog[0]->serial : -1, R.prog[1] ? R.prog[1]->serial : -1, vs0 ? (unsigned long long)vs0->hb : 0ULL, fs0 ? (unsigned long long)fs0->hb : 0ULL);
     for (int u = 0; u < 32; u++) if (R.nvn_tex[1][u]) {
         Tex *t = NULL; View v; SamplerParams sp;
         printf(" %d:%p", u, (nvn_front_handle(R.tpool, R.spool, R.nvn_tex[1][u], &t, &v, &sp) & 1) && t ? (void *)t->mem : NULL);

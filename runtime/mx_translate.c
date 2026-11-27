@@ -201,18 +201,27 @@ static void setcc_int(Mx *e, const char *res) { e->uses_cc = 1; emit(e, " cz = %
 
 /* ---------------------------------------------------------------- results */
 /* float result with optional saturation and condition code */
+/* TOMO_MX_FIX (Vulkan text; Mali black-lighting tests), a mask: 1 = FMZ zero tests and the NaN cases of .SAT / FMNMX on the
+ * bits, FMZ also with .SAT in FFMA; 2 = fragment SHFL.BFLY 1/2/3 as quad swaps, FSWZADD's quad lane from gl_FragCoord;
+ * 4 = shadow lookups at lod 0 as texture() in fragment stages when glslang has no GL_EXT_texture_shadow_lod. */
+static int mx_fix(const MxIn *in) {
+    static int m = -1;
+    if (m < 0) { const char *s = getenv("TOMO_MX_FIX"); m = s && s[0] ? atoi(s) : 0; }
+    return in->target == 1 ? m : 0;
+}
 static void fres(Mx *e, uint64_t i, const char *expr, int sat, int cc) {
     /* OpenGL vertex stage: every float result is precise. `precise gl_Position` did not reach back through the uint registers:
      * the driver contracted multiplies and adds differently in two programs with the same position arithmetic (a depth
      * pre-pass and the colour pass after it with a depth test for equality): no fragment passed and the Mii in Mii creation
      * was invisible. */
     emit(e, "%sfloat f = %s;", e->in->stage == MX_VERTEX && e->in->target != 1 ? "precise " : "", expr);
-    if (sat) emit(e, " f = clamp(f, 0.0, 1.0);");
+    if (sat) emit(e, mx_fix(e->in) & 1 ? " f = (floatBitsToUint(f) & 0x7fffffffu) > 0x7f800000u ? 0.0 : clamp(f, 0.0, 1.0);" : " f = clamp(f, 0.0, 1.0);");
     emit(e, " %s = U(f);", DST);
     if (cc) { e->uses_cc = 1; emit(e, " cz = f == 0.0 || isnan(f); cs = f < 0.0 || isnan(f); ccf = false; cov = false;"); }
 }
 static const char *fmz_mul(Mx *e, const char *a, const char *b, int fmz) {
     if (!fmz) return S(e, "%s * %s", a, b);
+    if (mx_fix(e->in) & 1) return S(e, "(((floatBitsToUint(%s) & 0x7fffffffu) == 0u || (floatBitsToUint(%s) & 0x7fffffffu) == 0u) ? 0.0 : %s * %s)", a, b, a, b);
     return S(e, "((%s == 0.0 || %s == 0.0) ? 0.0 : %s * %s)", a, b, a, b);
 }
 
@@ -454,6 +463,7 @@ static void op_tex(Mx *e, uint64_t i, int bindless) {
         const char *p = shadow_coords(e, t, coords, dim, dref);
         if (t == 7 && (explicit_lod || off || bias)) { fail(e, "TEX", "shadow cube array with lod/offset/bias"); return; }
         if (t == 7) call = S(e, "texture(%s, %s, %s)", smp, p, dref);
+        else if (e->in->no_shadow_lod && (mx_fix(e->in) & 4) && e->in->stage == MX_FRAGMENT && t == 3 && explicit_lod && !strcmp(lodv, "0.0") && !off) call = S(e, "texture(%s, %s)", smp, p);      /* TOMO_MX_FIX 4 */
         else if (e->in->no_shadow_lod && ((t == 3 && (explicit_lod || off || bias)) || (t == 6 && explicit_lod)))
             call = shadow_grad(e, t, smp, p, explicit_lod ? lodv : NULL, bias ? lod : NULL, off);
         else if (explicit_lod) call = off ? S(e, "textureLodOffset(%s, %s, %s, %s)", smp, p, lodv, off) : S(e, "textureLod(%s, %s, %s)", smp, p, lodv);
@@ -492,7 +502,7 @@ static void op_texs(Mx *e, uint64_t i) {
     case 7: call = vs ? S(e, "textureLod(%s, vec3(%s, %s, %s), 0.0)", SMP(e, unit, "2DArray", 0), FR(e, a + 1), FR(e, b), ARR(e, a))
                       : S(e, "texture(%s, vec3(%s, %s, %s))", SMP(e, unit, "2DArray", 0), FR(e, a + 1), FR(e, b), ARR(e, a)); break;
     case 8: call = S(e, "textureLod(%s, vec3(%s, %s, %s), 0.0)", SMP(e, unit, "2DArray", 0), FR(e, a + 1), FR(e, b), ARR(e, a)); break;
-    case 9: call = S(e, e->in->no_shadow_lod ? "textureGrad(%s, vec4(%s, %s, %s, %s), vec2(0.0), vec2(0.0))" : "textureLod(%s, vec4(%s, %s, %s, %s), 0.0)",
+    case 9: call = S(e, e->in->no_shadow_lod && (mx_fix(e->in) & 4) && !vs ? "texture(%s, vec4(%s, %s, %s, %s))" : e->in->no_shadow_lod ? "textureGrad(%s, vec4(%s, %s, %s, %s), vec2(0.0), vec2(0.0))" : "textureLod(%s, vec4(%s, %s, %s, %s), 0.0)",
                      SMP(e, unit, "2DArray", 1), FR(e, a + 1), FR(e, b), ARR(e, a), FR(e, b + 1)); break;
     case 10: call = vs ? S(e, "textureLod(%s, vec3(%s, %s, %s), 0.0)", SMP(e, unit, "3D", 0), FR(e, a), FR(e, a + 1), FR(e, b))
                        : S(e, "texture(%s, vec3(%s, %s, %s))", SMP(e, unit, "3D", 0), FR(e, a), FR(e, a + 1), FR(e, b)); break;
@@ -867,14 +877,17 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
         default: b = I32(e, i); c = X(e, MXB(i, 0, 8)); break;
         }
         const char *a = FN(e, A8, 0, is32 ? (int)MXB(i, 56, 1) : 0), *bb = FN(e, b, 0, is32 ? 0 : (int)MXB(i, 48, 1)), *cc = FN(e, c, 0, (int)(is32 ? MXB(i, 57, 1) : MXB(i, 49, 1)));
-        const char *expr = fmz && !sat ? S(e, "((%s == 0.0 || %s == 0.0) ? %s : fma(%s, %s, %s))", a, bb, cc, a, bb, cc) : S(e, "fma(%s, %s, %s)", a, bb, cc);
+        const int zb = mx_fix(e->in) & 1;
+        const char *expr = fmz && (!sat || zb) ? S(e, zb ? "(((floatBitsToUint(%s) & 0x7fffffffu) == 0u || (floatBitsToUint(%s) & 0x7fffffffu) == 0u) ? %s : fma(%s, %s, %s))" : "((%s == 0.0 || %s == 0.0) ? %s : fma(%s, %s, %s))", a, bb, cc, a, bb, cc) : S(e, "fma(%s, %s, %s)", a, bb, cc);
         fres(e, i, expr, sat, (int)(is32 ? MXB(i, 52, 1) : MXB(i, 47, 1)));
         break;
     }
     case MXOP_FMNMX_reg: case MXOP_FMNMX_cbuf: case MXOP_FMNMX_imm: {
         b = op == MXOP_FMNMX_reg ? R20 : op == MXOP_FMNMX_cbuf ? CB(e, i) : F20(e, i);
         const char *fa = FN(e, A8, MXB(i, 46, 1), MXB(i, 48, 1)), *fb = FN(e, b, MXB(i, 49, 1), MXB(i, 45, 1));
-        fres(e, i, S(e, "%s ? min(%s, %s) : max(%s, %s)", PR(e, MXB(i, 39, 3), (int)MXB(i, 42, 1)), fa, fb, fa, fb), 0, MXB(i, 47, 1));
+        const char *sel = PR(e, MXB(i, 39, 3), (int)MXB(i, 42, 1));
+        if (mx_fix(e->in) & 1) fres(e, i, S(e, "(floatBitsToUint(%s) & 0x7fffffffu) > 0x7f800000u ? %s : (floatBitsToUint(%s) & 0x7fffffffu) > 0x7f800000u ? %s : %s ? min(%s, %s) : max(%s, %s)", fa, fb, fb, fa, sel, fa, fb, fa, fb), 0, MXB(i, 47, 1));      /* Maxwell: a NaN operand gives the other */
+        else fres(e, i, S(e, "%s ? min(%s, %s) : max(%s, %s)", sel, fa, fb, fa, fb), 0, MXB(i, 47, 1));
         break;
     }
     case MXOP_FSET_reg: case MXOP_FSET_cbuf: case MXOP_FSET_imm: {
@@ -1362,7 +1375,8 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
     case MXOP_FSWZADD: {                       /* FSWZADD Rd, Ra, Rb, swz: (a * ma[k]) + (b * mb[k]), k = the lane's 2 bits of swz (quad derivatives) */
         unsigned swz = MXB(i, 28, 8);
         e->uses_shfl = 1;
-        emit(e, e->in->target == 1 ? "uint k = (%uu >> ((gl_SubgroupInvocationID & 3u) << 1u)) & 3u;" : "uint k = (%uu >> ((gl_SubGroupInvocationARB & 3u) << 1u)) & 3u;", swz);
+        if ((mx_fix(e->in) & 2) && e->in->stage == MX_FRAGMENT) emit(e, "uint k = (%uu >> (((uint(gl_FragCoord.x) & 1u) | ((uint(gl_FragCoord.y) & 1u) << 1u)) << 1u)) & 3u;", swz);
+        else emit(e, e->in->target == 1 ? "uint k = (%uu >> ((gl_SubgroupInvocationID & 3u) << 1u)) & 3u;" : "uint k = (%uu >> ((gl_SubGroupInvocationARB & 3u) << 1u)) & 3u;", swz);
         emit(e, " float ma = k == 0u ? -1.0 : k == 1u ? 1.0 : k == 2u ? -1.0 : 0.0; float mb = k == 2u ? 1.0 : -1.0;");
         emit(e, " %s = U(F(%s) * ma + F(%s) * mb);", DST, A8, R20);
         break;
@@ -1381,7 +1395,10 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
         const char *b = MXB(i, 28, 1) ? S(e, "%uu", (unsigned)MXB(i, 20, 5)) : R20;
         static const char *const fn[4] = {"shuffleNV", "shuffleUpNV", "shuffleDownNV", "shuffleXorNV"}, *const fk[4] = {"subgroupShuffle", "subgroupShuffleUp", "subgroupShuffleDown", "subgroupShuffleXor"};
         e->uses_shfl = 1;
-        if (e->in->target == 1) emit(e, "%s = %s(%s, %s);", DST, fk[mode], A8, b);       /* Vulkan: KHR shuffles, the whole subgroup (32 lanes on NVIDIA, as the console) */
+        static const char *const qs[4] = {NULL, "subgroupQuadSwapHorizontal", "subgroupQuadSwapVertical", "subgroupQuadSwapDiagonal"};
+        unsigned bi = MXB(i, 28, 1) ? (unsigned)MXB(i, 20, 5) : 0;
+        if (e->in->target == 1 && (mx_fix(e->in) & 2) && e->in->stage == MX_FRAGMENT && mode == 3 && bi >= 1 && bi <= 3) emit(e, "%s = %s(%s);", DST, qs[bi], A8);
+        else if (e->in->target == 1) emit(e, "%s = %s(%s, %s);", DST, fk[mode], A8, b);       /* Vulkan: KHR shuffles, the whole subgroup (32 lanes on NVIDIA, as the console) */
         else emit(e, "%s = %s(%s, %s, 32u);", DST, fn[mode], A8, b);
         if (pp != 7) emit(e, " %s = true;", PD(e, pp));
         break;
@@ -1755,6 +1772,7 @@ int mx_translate(const MxIn *in, MxOut *out) {
         emit(&h, "#version 460 compatibility\n#extension GL_ARB_bindless_texture : require\n#extension GL_NV_gpu_shader5 : enable\n#extension GL_ARB_gpu_shader_int64 : enable\n"
                  "#extension GL_ARB_shader_ballot : enable\n#extension GL_ARB_shader_group_vote : enable\n#extension GL_EXT_texture_shadow_lod : enable\n");
         if (e->uses_shfl && !vk) emit(&h, "#extension GL_NV_shader_thread_shuffle : enable\n");
+        if (vk && (mx_fix(in) & 2)) emit(&h, "#extension GL_KHR_shader_subgroup_quad : enable\n");
         if (e->uses_layer_out || e->uses_vp_out) emit(&h, "#extension GL_ARB_shader_viewport_layer_array : require\n");
         emit(&h, "%s", k_prelude);
         if (vk && in->stage == MX_FRAGMENT && in->screen_scale && e->uses_fcs) emit(&h, "layout(push_constant) uniform MXPC { uvec2 mx_alpha; float mx_point_size; float mx_fcs; };\n");      /* track O */

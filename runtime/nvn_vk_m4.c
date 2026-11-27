@@ -257,7 +257,14 @@ static void vstage_build(VStage *v, const SSrc *src) {
             uint64_t spv_hash = 0;
             {   /* TEST: TOMO_VK_GLSL=<folder>: every translated stage's text as <stage>_<hash>.glsl */
                 const char *gd = getenv("TOMO_VK_GLSL");
-                if (gd) { char pth[300]; snprintf(pth, sizeof pth, "%s/%d_id%d.glsl", gd, s, v->id); FILE *gf = fopen(pth, "w"); if (gf) { fputs(out.glsl, gf); fclose(gf); } }
+                if (gd) { char pth[300]; snprintf(pth, sizeof pth, "%s/%d_%016llx.glsl", gd, s, (unsigned long long)v->hb); FILE *gf = fopen(pth, "w"); if (gf) { fputs(out.glsl, gf); fclose(gf); } }
+            }
+            {   static int sst = -1; if (sst < 0) sst = getenv("TOMO_VK_STAGESTAT") != NULL;      /* TEST: what a translated stage uses */
+                const char *g = out.glsl;
+                if (sst) printf("mx_stat: %s code %016llx: shuffle %d quad %d ballot %d vote %d laneid %d fswzadd %d textureGrad %d clip %d discard %d fmz %d\n", what, (unsigned long long)v->hb,
+                    strstr(g, "subgroupShuffle") != NULL, strstr(g, "subgroupQuad") != NULL, strstr(g, "subgroupBallot") != NULL, (strstr(g, "subgroupAll") || strstr(g, "subgroupAny")) ? 1 : 0,
+                    strstr(g, "gl_SubgroupInvocationID") != NULL, strstr(g, "float ma = k ==") != NULL, strstr(g, "textureGrad") != NULL, strstr(g, "gl_ClipDistance") != NULL, strstr(g, "discard") != NULL,
+                    (strstr(g, "== 0.0 ||") || strstr(g, "0x7fffffffu) == 0u")) ? 1 : 0);
             }
             if (in.screen_scale) { InterlockedIncrement64(&g_rs_stages); if (strstr(out.glsl, "mx_fcs)")) InterlockedIncrement64(&g_rs_fcs); if (strstr(out.glsl, "mx_tf(")) InterlockedIncrement64(&g_rs_tf); }
             v->mod = module_from_glsl(s, out.glsl, what, &spv_hash);
