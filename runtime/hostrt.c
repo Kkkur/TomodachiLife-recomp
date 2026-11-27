@@ -12,6 +12,7 @@
 
 #define FILE_OFF 0x1000ULL
 #define IMAGE_SIZE 0x7500000ULL          /* the whole image with bss: 13.0.4 and 13.0.5 both end below it */
+uint64_t g_import_base = 0x7300000000ULL, g_hostfn_base = 0x7400000000ULL;   /* hostrt.h IMPORT_BASE, HOSTFN_BASE */
 
 /* ---------------------------------------------------------------- game builds (docs/VERSIONS.md)
  * The layout of main is read from main.elf (load_layout): its PT_LOAD segments (nso2elf.py writes text, read-only data,
@@ -1336,7 +1337,7 @@ void runtime_init(const char *elf, const char *trace_path) {
     if (mem != (void *)GUEST_BASE) { fprintf(stderr, "cannot map guest image at 0x%llx\n", GUEST_BASE); exit(1); }
     /* data symbols provided by other modules: zero-filled placeholders, IMPORT_SLOT bytes each */
     void *imp = VirtualAlloc((void *)IMPORT_BASE, (SIZE_T)dyn_sym_count * IMPORT_SLOT, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (imp != (void *)IMPORT_BASE) { fprintf(stderr, "cannot map import area\n"); exit(1); }
+    if (imp != (void *)IMPORT_BASE) { fprintf(stderr, "cannot map import area at 0x%llx\n", (unsigned long long)IMPORT_BASE); exit(1); }
     FILE *f = fopen(elf, "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", elf); exit(1); }
     load_layout(f, elf);
@@ -1424,6 +1425,9 @@ int audit_trivial(ImportFn fn, long long *x0, int *sets_x0) {
     long long rax = 0;
     *x0 = 0; *sets_x0 = 0;
     if (!p) return 0;
+#if !defined(__x86_64__) && !defined(_M_X64)
+    return 0;                                    /* the patterns below are x86-64 machine code */
+#endif
     for (int hop = 0; hop < 4 && p[0] == 0xE9; hop++) p = p + 5 + *(const int *)(p + 1);      /* linker thunk / tail jump */
     for (int step = 0; step < 12; step++) {
         const unsigned char *q = p;

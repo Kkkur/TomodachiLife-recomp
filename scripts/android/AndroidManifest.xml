@@ -17,7 +17,8 @@
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
 
-    <application android:label="Tomodachi Life"
+    <application android:name=".TomoApp"
+        android:label="Tomodachi Life"
         android:allowBackup="false"
         android:appCategory="game"
         android:isGame="true"

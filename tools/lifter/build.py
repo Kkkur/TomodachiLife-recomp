@@ -427,7 +427,7 @@ def cmd_link(host_only=False):
     elif TARGET_ANDROID:      # libmain.so, which SDL's activity loads; the game library by name from the app's library folder
         game = (['-L', HERE, '-l:' + GAME_DLL, '-Wl,--no-undefined'] if not host_only or os.path.exists(os.path.join(HERE, GAME_DLL))
                 else ['-Wl,--unresolved-symbols=ignore-in-object-files'])      # (host alone with the library built: still linked to it, DT_NEEDED)
-        r = subprocess.run([CLANG] + PLAT_FLAGS + ['-shared', '-Wl,-soname,libmain.so'] + objs + game + LIBS + ['-o', out], capture_output=True, text=True, errors='replace')
+        r = subprocess.run([CLANG] + PLAT_FLAGS + ['-shared', '-Wl,-soname,libmain.so', '-Wl,--wrap=exit'] + objs + game + LIBS + ['-o', out], capture_output=True, text=True, errors='replace')
     else:
         r = subprocess.run([CLANG] + objs + [game_import_lib(objdir), os.path.join(SDL_DIR, 'SDL3.lib')] + LIBS + debug_link_flags(out) + ['-o', out], capture_output=True, text=True, errors='replace')
     if r.returncode == 0 and not TARGET_POSIX:

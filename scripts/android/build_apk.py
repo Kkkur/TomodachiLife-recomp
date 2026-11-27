@@ -19,7 +19,7 @@ import zipfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PACKAGE = 'org.tomodachirecomp.game'
-LIBS = ('libmain.so', 'libtomodachi_game.so', 'libSDL3.so', 'libssbu_glslang.so')
+LIBS = ('libmain.so', 'libtomodachi_game.so', 'libSDL3.so', 'libssbu_glslang.so', 'libtomo_va.so')
 MIN_SDK, TARGET_SDK = 29, 35
 
 
@@ -72,7 +72,7 @@ def main():
     tmp = tempfile.mkdtemp(prefix='apk_', dir=os.path.dirname(out))
     try:
         # SDL's Java classes -> classes.dex
-        java = glob.glob(os.path.join(sdl[-1], 'org', 'libsdl', 'app', '*.java'))
+        java = glob.glob(os.path.join(sdl[-1], 'org', 'libsdl', 'app', '*.java')) + glob.glob(os.path.join(REPO, 'scripts', 'android', 'java', '**', '*.java'), recursive=True)
         os.makedirs(os.path.join(tmp, 'classes'))
         run([os.path.join(jdk, 'javac' + ext), '-source', '8', '-target', '8', '-nowarn', '-encoding', 'UTF-8', '-Xlint:-options',
              '-classpath', jar, '-d', os.path.join(tmp, 'classes')] + java)

@@ -97,6 +97,16 @@ def glslang_lib(ndk, abi, clang, out):
     shutil.rmtree(o, ignore_errors=True)
 
 
+def va_lib(abi, clang, out):
+    """libtomo_va.so: the lifted code's fixed address ranges reserved before the big libraries load (scripts/android/va_reserve.c)."""
+    src = os.path.join(REPO, 'scripts', 'android', 'va_reserve.c')
+    if os.path.isfile(out) and os.path.getmtime(out) >= os.path.getmtime(src):
+        return
+    target = {'x86_64': 'x86_64', 'arm64-v8a': 'aarch64'}[abi]
+    subprocess.run([clang, '--target=%s-linux-android29' % target, '-O2', '-shared', '-fPIC', src, '-o', out,
+                    '-llog', '-Wl,--no-undefined', '-Wl,-soname,libtomo_va.so', '-s'], check=True)
+
+
 def stage(pc_work, work):
     """The PC build's work folder without its objects and binaries; gen_eh_o2 (the lifted C) by a junction."""
     os.makedirs(work, exist_ok=True)
@@ -137,6 +147,7 @@ def main():
     os.makedirs(libs, exist_ok=True)
     sdl3_lib(ndk, a.abi, sdl, os.path.join(libs, 'libSDL3.so'))
     glslang_lib(ndk, a.abi, clang, os.path.join(libs, 'libssbu_glslang.so'))
+    va_lib(a.abi, clang, os.path.join(libs, 'libtomo_va.so'))
     deps = os.environ.get('SSBU_DEPS') or os.path.join(REPO, 'deps')      # as scripts/setup.py
     vulkan = os.environ.get('VULKAN_HEADERS') or os.path.join(deps, 'Vulkan-Headers')
     imgui = os.environ.get('IMGUI_ROOT') or os.path.join(deps, 'imgui')

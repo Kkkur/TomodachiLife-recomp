@@ -1020,6 +1020,49 @@ UINT ResetWriteWatch(LPVOID base, SIZE_T size) {
     return i < 0;
 }
 #endif
+/* Android (scripts/android/va_reserve.c): libtomo_va.so reserves the fixed ranges of the lifted code (no access) before the
+ * big libraries load and lists them in TOMO_VA_RESERVED ("lo-hi,..." in hex). A fixed VirtualAlloc whose range is taken
+ * maps over such a reservation (MAP_FIXED); each one is handed over once. */
+typedef struct { uintptr_t lo, hi; int used; } VaRes;
+static VaRes g_vares[8];
+static int g_nvares = -1;
+static int va_take(uintptr_t lo, size_t n) {               /* g_vm_lock held */
+    if (g_nvares < 0) {
+        const char *s = getenv("TOMO_VA_RESERVED");
+        g_nvares = 0;
+        while (s && *s && g_nvares < 8) {
+            char *e;
+            uintptr_t a = (uintptr_t)strtoull(s, &e, 16);
+            if (*e != '-') break;
+            uintptr_t b = (uintptr_t)strtoull(e + 1, &e, 16);
+            g_vares[g_nvares].lo = a; g_vares[g_nvares].hi = b; g_vares[g_nvares].used = 0; g_nvares++;
+            s = *e == ',' ? e + 1 : e;
+        }
+    }
+    for (int i = 0; i < g_nvares; i++)
+        if (!g_vares[i].used && lo >= g_vares[i].lo && lo + n <= g_vares[i].hi) { g_vares[i].used = 1; return 1; }
+    return 0;
+}
+#ifndef __APPLE__
+/* A fixed VirtualAlloc failed: what is mapped within 256 MB of it ('*' = overlaps), on stderr (last_run.log on Android). */
+static void vm_conflict(uintptr_t lo, size_t n, int err) {   /* g_vm_lock held */
+    static int reports;
+    if (reports++ >= 8) return;
+    fprintf(stderr, "VirtualAlloc: 0x%llx..0x%llx cannot be mapped (%s); /proc/self/maps around it:\n", (unsigned long long)lo, (unsigned long long)(lo + n), strerror(err));
+    FILE *f = fopen("/proc/self/maps", "r");
+    char line[512];
+    int shown = 0;
+    uintptr_t wlo = lo > 0x10000000 ? lo - 0x10000000 : 0, whi = lo + n + 0x10000000;
+    while (f && shown < 40 && fgets(line, sizeof line, f)) {
+        unsigned long long a, b;
+        if (sscanf(line, "%llx-%llx", &a, &b) == 2 && b > wlo && a < whi) { fprintf(stderr, "  %c %s", a < lo + n && b > lo ? '*' : ' ', line); shown++; }
+    }
+    if (f) fclose(f);
+    if (!shown) fprintf(stderr, "  (nothing mapped within 256 MB of it)\n");
+}
+#else
+#define vm_conflict(lo, n, err) ((void)0)
+#endif
 /* MEM_RESERVE maps the range PROT_NONE (address space only) and MEM_COMMIT is an mprotect; reservations start on 64 KB, the
  * Windows allocation granularity. Decommit (VirtualFree MEM_DECOMMIT) drops the pages, so a new commit reads zeros as on Windows. */
 LPVOID VirtualAlloc(LPVOID addr, SIZE_T size, DWORD type, DWORD prot) {
@@ -1039,8 +1082,13 @@ LPVOID VirtualAlloc(LPVOID addr, SIZE_T size, DWORD type, DWORD prot) {
 #endif
         int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
         void *p;
-        if (addr) p = mmap((void *)lo, nm, mprot, flags | MAP_FIXED_NOREPLACE, -1, 0);
-        else {
+        if (addr) {
+            p = mmap((void *)lo, nm, mprot, flags | MAP_FIXED_NOREPLACE, -1, 0);
+            int err = errno;
+            if (p != MAP_FAILED && (uintptr_t)p != lo) { munmap(p, nm); p = MAP_FAILED; err = EEXIST; }   /* (a hint only: macOS, Linux before 4.17) */
+            if (p == MAP_FAILED && va_take(lo, nm)) p = mmap((void *)lo, nm, mprot, flags | MAP_FIXED, -1, 0);   /* our own early reservation (Android) */
+            if (p == MAP_FAILED) vm_conflict(lo, nm, err);
+        } else {
             /* 64 KB alignment: over-allocate and trim */
             p = mmap(NULL, nm + 0x10000, mprot, flags, -1, 0);
             if (p != MAP_FAILED) {

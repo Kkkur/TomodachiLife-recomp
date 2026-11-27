@@ -14,12 +14,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdint.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <jni.h>
 #include <SDL3/SDL.h>
 
 int tomo_main(int argc, char **argv);                 /* boot.c's main, compiled under that name for Android (build.py) */
+/* build.py links libmain.so with --wrap=exit: the runtime's exit() ends the process at once. A real exit() ran every
+ * library's destructors while SDL's and Android's render threads still ran (a destroyed mutex, then SIGSEGV in the
+ * gralloc mapper), which hid the runtime's own message. */
+__attribute__((noreturn)) void __wrap_exit(int code) { fflush(NULL); _exit(code); }
 extern int __argc;                                    /* plat_posix.c */
 extern char **__argv;
 
@@ -105,6 +110,19 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[]) {
     snprintf(p, sizeof p, "%s/last_run.log", ext);
     if (freopen(p, "w", stdout)) dup2(fileno(stdout), 2);
     setvbuf(stdout, NULL, _IOLBF, 0);
+    {   /* the fixed address ranges, reserved by libtomo_va.so before the big libraries loaded (scripts/android/va_reserve.c) */
+        extern uint64_t g_import_base, g_hostfn_base;      /* hostrt.c: IMPORT_BASE, HOSTFN_BASE */
+        const char *r = getenv("TOMO_VA_REPORT"), *fail = getenv("TOMO_VA_FAIL"), *v;
+        if (r) fputs(r, stdout);
+        else printf("android: libtomo_va.so did not run: the fixed address ranges were not reserved before the libraries loaded\n");
+        if ((v = getenv("TOMO_VA_IMPORT")) != NULL) g_import_base = strtoull(v, NULL, 16);
+        if ((v = getenv("TOMO_VA_HOSTFN")) != NULL) g_hostfn_base = strtoull(v, NULL, 16);
+        if (fail) {
+            snprintf(msg, sizeof msg, "This device already uses the memory address %s that the game's code is built for, so the game "
+                     "cannot start. Restart the device and try again: the layout changes with each restart. Details are in last_run.log.", fail);
+            return stop(msg);
+        }
+    }
     {   /* env.txt beside the log: NAME=value lines set for this start (a desktop build's environment variables, e.g.
          * SSBU_VK_NO_BC=1 or SSBU_VK_VALIDATE=1, which an Android app cannot be given otherwise); # starts a comment */
         char line[512];
