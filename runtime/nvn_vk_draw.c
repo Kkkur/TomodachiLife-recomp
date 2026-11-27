@@ -432,6 +432,34 @@ static void slot_wait(Slot *s) {
 static void garbage_collect(void);
 static uint32_t g_tset_gen = 1;                   /* texture descriptor sets live as long as the command buffer whose pools they come from */
 static int g_tset_used, g_tset_list_used;
+/* TOMO_VK_SYNC (Mali black lighting, 2026-11-27): extra synchronization, a bit mask (default 1; 0 = none, as before).
+ *   1   an attachment in GENERAL layout (a feedback target: the cube mip chains) gets an image barrier at every pass begin
+ *       (vt_layout adds nothing when the layout stays GENERAL, so pass N+1 read level n before pass N's writes landed)
+ *   2   a memory barrier (attachment / shader / transfer writes -> reads) at every pass begin
+ *   4   a full barrier (all commands, memory write -> read/write) at every pass begin
+ *   8   a full barrier after every dispatch
+ *   16  submit and wait for the GPU at every pass begin (what the probe's read-backs did)
+ *   32  a host-write barrier at the start of every command buffer
+ *   64  submit and wait for the GPU after every dispatch
+ *   128 the game's barriers (OP_BARRIER bits 2/4/0x10/0x20) end the pass and record a memory barrier (OpenGL: glTextureBarrier) */
+static int g_vsync = -1;
+static LONG64 g_vsync_n[8];
+static int vk_sync(void) {
+    if (g_vsync < 0) { const char *e = getenv("TOMO_VK_SYNC"); g_vsync = e && e[0] ? (int)strtol(e, NULL, 0) : 1; printf("nvn_vk: TOMO_VK_SYNC = 0x%x\n", g_vsync); }
+    return g_vsync;
+}
+static void vk_mem_barrier(int full) {             /* outside a pass, while recording */
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    VkFlags gfx = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                  VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    if (full) { mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT; }
+    else {
+        mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    }
+    vkCmdPipelineBarrier(R.cmd, full ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : gfx, full ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : gfx, 0, 1, &mb, 0, NULL, 0, NULL);
+}
 static void cmd_begin(void) {
     if (R.recording) return;
     g_tset_gen++; g_tset_used = 0; g_tset_list_used = 0;
@@ -445,6 +473,8 @@ static void cmd_begin(void) {
     VKC(vkResetCommandBuffer(s->cmd, 0));
     VKC(vkBeginCommandBuffer(s->cmd, &bi));
     R.cmd = s->cmd; R.recording = 1; R.in_pass = 0; R.pipe_bound = NULL; R.dyn_dirty = R.vi_dirty = 1;
+    if (vk_sync() & 32) { VkMemoryBarrier hb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER}; hb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT; hb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        vkCmdPipelineBarrier(s->cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &hb, 0, NULL, 0, NULL); g_vsync_n[5]++; }
     if (g_ts_on < 0) {
         g_ts_on = getenv("SSBU_VK_GPUTIME") && atoi(getenv("SSBU_VK_GPUTIME")) && V.props.limits.timestampComputeAndGraphics;
         if (g_ts_on) { VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = NSLOT * 2; VKC(vkCreateQueryPool(V.device, &qi, NULL, &g_ts_pool)); }
@@ -2064,12 +2094,42 @@ static void bc_rt_flush(void) {      /* (the pass has ended) the scratches' texe
 }
 static void fl_pass(int w, int h, int fmt, int win, int ncol, int depth);      /* nvn_vk_flash.c (session 13) */
 static int g_vk_test;                              /* session 13, TEST ONLY: SSBU_VK_TEST (see the dynamic state) */
+static void pass_sync_barriers(int w, int h) {     /* TOMO_VK_SYNC 1 / 2 / 4: outside the pass, just before vkCmdBeginRendering */
+    int m = vk_sync();
+    if (m & 1) {
+        VkImageMemoryBarrier b[9]; VkImage seen[9]; uint32_t n = 0;
+        for (int i = -1; i < R.ncol; i++) {
+            Tex *t = i < 0 ? R.depth.tex : R.col[i].tex;
+            VTex *vt = t && !t->dead ? (VTex *)t->vk : NULL;
+            if (!vt || vt->layout != VK_IMAGE_LAYOUT_GENERAL) continue;
+            uint32_t k = 0; while (k < n && seen[k] != vt->img) k++;
+            if (k < n) continue;
+            seen[n] = vt->img;
+            memset(&b[n], 0, sizeof b[n]); b[n].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b[n].srcQueueFamilyIndex = b[n].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b[n].image = vt->img;
+            b[n].subresourceRange.aspectMask = vt->aspect; b[n].subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS; b[n].subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+            b[n].oldLayout = b[n].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b[n].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            b[n].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            n++;
+        }
+        if (n) {
+            VkFlags src = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+            VkFlags dst = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            vkCmdPipelineBarrier(R.cmd, src, dst, 0, 0, NULL, 0, NULL, n, b);
+            if (g_vsync_n[0]++ < 8) printf("nvn_vk_sync: frame %lld: barrier on %u GENERAL attachment image(s) before a %dx%d pass\n", (long long)nvn_front_frame_next(), n, w, h);
+        }
+    }
+    if (m & 2) { vk_mem_barrier(0); g_vsync_n[1]++; }
+    if (m & 4) { vk_mem_barrier(1); g_vsync_n[2]++; }
+}
 static int pass_begin(void) {
     VkRenderingAttachmentInfo ca[8], da;
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
     int w = 0, h = 0;
     if (R.in_pass) return 1;
     if (g_split < 0) { const char *e = getenv("SSBU_VK_SPLIT"); g_split = e ? atoi(e) : VK_SPLIT_DEFAULT; }
+    if ((vk_sync() & 16) && R.recording) { cmd_wait_all(); g_vsync_n[4]++; }      /* TOMO_VK_SYNC 16 */
     if (g_split > 0 && R.recording && g_cmd_draws >= g_split) { cmd_submit(NULL, NULL); g_splits++; }      /* round 16: the GPU starts on what is recorded so far (a pass has just ended: nothing is cut in two) */
     /* issue #45: drivers that charge a pool for every descriptor of a layout (Mesa: 61 KB per texture set of the stage libraries' layout) filled 16 pools in one frame. A slot keeps its pools, so this bounds what they hold */
     if (R.recording && R.slot[R.cur].ipool >= 16) { cmd_submit(NULL, NULL); g_pool_splits++; }
@@ -2136,6 +2196,7 @@ static int pass_begin(void) {
         }
     }
     cmd_begin();                                   /* vt_get may have submitted (ring wrap) */
+    if (vk_sync() & 7) pass_sync_barriers(w, h);
     ri.renderArea.extent.width = (uint32_t)w; ri.renderArea.extent.height = (uint32_t)h; ri.layerCount = 1; ri.colorAttachmentCount = (uint32_t)R.ncol; ri.pColorAttachments = ca;
     if (g_pt_on > 0) { Tex *c0 = R.ncol ? R.col[0].tex : NULL; pt_mark(w, h, R.ncol, c0 ? (int)c0->b.format : 0, ri.pDepthAttachment != NULL, c0 && wintex_is(c0), 0); }
     CKPT_OP("pass begin (first colour view, w, h, colour count)", ca[0].imageView, w, h, R.ncol);
@@ -3421,6 +3482,7 @@ static void compute_dispatch_run(Prog *p, Stage *st, VStage *v, uint32_t gx, uin
     vkCmdBindDescriptorSets(R.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, v->cl, 0, 2, sets, 0, NULL);
     if (D.has_ckpt) ckpt_mark(2, 0, gx, gy, gz, 0, 0);
     vkCmdDispatch(R.cmd, gx, gy, gz);
+    if (vk_sync() & 8) { vk_mem_barrier(1); g_vsync_n[3]++; }
     if (v->ssbo_w) {                               /* what the dispatch wrote is read by later dispatches and draws of this command buffer */
         VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
@@ -3428,6 +3490,7 @@ static void compute_dispatch_run(Prog *p, Stage *st, VStage *v, uint32_t gx, uin
         CDisp *d = &g_cdisp[g_ncdisp++];
         d->wm_off = wm_off; d->written = v->ssbo_w; memcpy(d->cb, wcb, sizeof wcb);
     }
+    if (vk_sync() & 64) { cmd_wait_all(); g_vsync_n[6]++; }
 }
 /* Everything of a draw up to the draw call. topo: NVN primitive. Returns 0 when the draw cannot be done (counted as skipped). */
 static uint64_t g_dt_voff[16]; static VkBuffer g_dt_vb[16]; int nvn_front_draw_tag(void);      /* round 17, test (SSBU_DRAWTAG): see dt_vk */
@@ -4678,7 +4741,12 @@ static void exec(const Cmd *m, int depth) {
     case OP_REPORT_VALUE: nvn_front_report_value((uint32_t)a[0], a[1]); break;
     case OP_ROWSTRIDE: R.row_stride = (int64_t)a[0]; break;      /* PR #14 (xtlg511): no longer read by the copies (they carry their own strides); kept as state */
     case OP_IMAGESTRIDE: R.image_stride = (int64_t)a[0]; break;
-    case OP_BARRIER: if (a[0] & 0x10) nvn_front_barrier_texmem(); break;      /* ordering bits: every draw is recorded in order; feedback is handled at the draw */
+    case OP_BARRIER: if (a[0] & 0x10) nvn_front_barrier_texmem();
+        if ((vk_sync() & 128) && (a[0] & 0x36)) {     /* TOMO_VK_SYNC 128: as OpenGL's glTextureBarrier (nvn_gl.c) */
+            pass_end(); cmd_begin(); vk_mem_barrier(0);
+            if (g_vsync_n[7]++ < 8) printf("nvn_vk_sync: frame %lld: game barrier bits 0x%llx: pass ended, memory barrier\n", (long long)nvn_front_frame_next(), (unsigned long long)a[0]);
+        }
+        break;      /* ordering bits: every draw is recorded in order; feedback is handled at the draw */
     case OP_DISPATCH: { LONG64 t0 = tk(); compute_dispatch((uint32_t)a[0], (uint32_t)a[1], (uint32_t)a[2]); g_tm[2] += tk() - t0; break; }
     case OP_COPY_BUF_BUF: if (cb_touches(a[0], a[2]) || cb_touches(a[1], a[2])) { CB_WHY(CBW_GCMD, a[0], a[2]); cb_sync(); } if (g_cb_nkept) { cb_kept_range(a[0], a[2], 3); cb_kept_range(a[1], a[2], 3); } if (a[0] && a[1]) { memmove(P(a[1]), P(a[0]), (size_t)a[2]); nvn_front_ww_note(a[1], a[2]); } R.gen++; break;      /* guest memory is read / written: what compute wrote must be there (as OpenGL's compute_flush) */
     case OP_UPDATE_UBO: if (cb_touches(a[0] + a[2], a[3])) { CB_WHY(CBW_GCMD, a[0] + a[2], a[3]); cb_sync(); }      /* only over what compute writes (OpenGL lands only overlapping ranges too): 2 waits for the GPU a frame on the island, 5 ms */ if (g_cb_nkept) cb_kept_range(a[0] + a[2], a[3], 3); if (a[0]) { memcpy((uint8_t *)P(a[0]) + a[2], blob, (size_t)a[3]); nvn_front_ww_note(a[0] + a[2], a[3]); } R.gen++; break;
