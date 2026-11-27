@@ -2480,6 +2480,15 @@ static void resolve_sampler(int s, VStage *v, int i) {
         if (t->alias_from) alias_refresh_vk(t, 0);
         VTex *vt = vt_get(t);
         if (r & 2) smp_fit_format(&sp, vt->fmt, t->b.format);
+        {   /* TOMO_VK_SHADOWCHK (Mali test): shader shadow type vs sampler compare state; 2 = force them to match */
+            static int sc = -2; if (sc == -2) sc = getenv("TOMO_VK_SHADOWCHK") ? atoi(getenv("TOMO_VK_SHADOWCHK")) : 0;
+            int want = v->smp[i].shadow != 0, has = (r & 2) && sp.cmode == 1;
+            if (sc && want != has) {
+                static int n; if (n++ < 40) printf("nvn_vk_shadowchk: program #%d %s unit %u dim %d: shader shadow %d, sampler %s cmode %d cfunc %d, texture format 0x%x %dx%d target %d\n",
+                    R.prog[s] ? R.prog[s]->serial : -1, s ? "fragment" : "vertex", u, (int)v->smp[i].dim, want, (r & 2) ? "from handle" : "DEFAULT (no compare)", (r & 2) ? sp.cmode : -1, (r & 2) ? sp.cfunc : -1, t->b.format, t->b.width, t->b.height, t->b.target);
+                if (sc >= 2 && (r & 2)) { sp.cmode = (uint8_t)want; if (want && !sp.cfunc) sp.cfunc = 4; }      /* NVN 4 = LEQUAL */
+            }
+        }
         EView e;
         int attached = R.depth.tex == t, dim = v->smp[i].dim;
         for (int k = 0; k < R.ncol; k++) attached |= R.col[k].tex == t;
